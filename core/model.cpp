@@ -731,6 +731,7 @@ std::unique_ptr<Model> Model::load(const std::string & path) {
         fprintf(stderr, "gguf: %zu shards, %zu tensors total\n", shards.size(), total_tensors);
 
     m->load_hparams();
+    m->split_merged_rows();
     m->load_vocab();
     return m;
 }
@@ -984,6 +985,53 @@ void Model::load_vocab() {
     vocab_.add_bos       = gguf_bool(gguf_, "tokenizer.ggml.add_bos_token", vocab_.pre == "lfm2");
     vocab_.chat_template = gguf_str(gguf_, "tokenizer.chat_template", "");
     if (hp_.n_vocab == 0) hp_.n_vocab = (uint32_t) vocab_.tokens.size();
+}
+
+// Unsloth's qwen4exp files (Qwen4) merge matmuls that read the same input into
+// one [n_in, n_a + n_b] weight: attn_qkv|attn_gate, ssm_beta|ssm_alpha and
+// hc_*_down|hc_*_inject. Their rows are contiguous in the file, so each part is
+// a plain tensor at an offset into the merged one -- and every path here,
+// resident or streamed, already reads tensors by (file, offset, nbytes).
+void Model::split_merged_rows() {
+    if (hp_.arch != Arch::QWEN4EXP) return;
+    struct Rule { const char * merged, * a, * b; };
+    const Rule rules[] = {
+        { "attn_qkv_gate",      "attn_qkv",      "attn_gate"      },
+        { "ssm_beta_alpha",     "ssm_beta",      "ssm_alpha"      },
+        { "hc_attn_down_inject","hc_attn_down",  "hc_attn_inject" },
+        { "hc_ffn_down_inject", "hc_ffn_down",   "hc_ffn_inject"  },
+    };
+    int n_split = 0;
+    for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        for (const Rule & r : rules) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            const std::string nm  = pfx + r.merged + ".weight";
+            auto it = tensors_.find(nm);
+            if (it == tensors_.end()) continue;
+            ggml_tensor * t = it->second;
+            const int64_t rows = t->ne[1];
+            const int64_t n_b  = !strcmp(r.b, "attn_gate") ? (int64_t) hp_.ssm_d_inner
+                               : !strcmp(r.b, "ssm_alpha") ? rows / 2
+                               :                             (int64_t) hp_.hc_count;
+            if (ggml_n_dims(t) != 2 || n_b <= 0 || n_b >= rows)
+                throw std::runtime_error("qwen4exp: unexpected shape for " + nm);
+            const Src s = src_.at(nm);
+            const int64_t n_rows[2] = { rows - n_b, n_b };
+            size_t off = s.off;
+            for (int part = 0; part < 2; ++part) {
+                const std::string pn = pfx + (part ? r.b : r.a) + ".weight";
+                ggml_tensor * pt = ggml_new_tensor_2d(meta_, t->type, t->ne[0], n_rows[part]);
+                ggml_set_name(pt, pn.c_str());
+                tensors_[pn] = pt;
+                src_[pn] = { s.path, off };
+                off += ggml_nbytes(pt);
+            }
+            tensors_.erase(it);
+            src_.erase(nm);
+            ++n_split;
+        }
+    }
+    if (n_split) fprintf(stderr, "qwen4exp: split %d merged weights\n", n_split);
 }
 
 ggml_tensor * Model::tensor(const std::string & name) const {

@@ -57,6 +57,9 @@ struct ChatMessage {
 struct ChatPromptOptions {
     bool add_generation_prompt = true;
     bool reasoning             = true;   // enable_thinking (generation prompt only)
+    // Qwen4's reasoning_effort: xhigh, high, low or off. Empty = high, or off
+    // when !reasoning. Other templates ignore it.
+    std::string effort;
     bool preserve_thinking     = false;  // keep <think> blocks of all past assistant turns
     bool add_vision_id         = false;  // prefix images with "Picture N: "
     int  n_image_tokens        = 1;      // <|image_pad|> repetitions per image (e.g. 576)

@@ -76,11 +76,15 @@ struct RuntimeConfig {
     //   "disk" streams the ~n_heads rows a token needs, keeping ngram_cache_mb
     //          of them in host memory. Bandwidth is trivial, IOPS is not.
     //   "ram"  holds the whole table (still quantised) in host memory.
+    //   "auto" ram when the table fits in the RAM left after the weights (and a
+    //          RAM expert tier) are placed, with the expert tier's margin;
+    //          disk otherwise. Decided after loading, so the experts come first:
+    //          a token reads ~n_heads table rows but hundreds of expert slabs.
     //   "off"  skips the module. The n-gram branch is a gated add onto the
     //          residual, so the stack still runs; quality is whatever the model
     //          is without it. On a machine where the experts would otherwise
     //          have to stay on disk, this is what buys them a place in RAM.
-    std::string ngram_mode     = "disk";
+    std::string ngram_mode     = "auto";
     size_t      ngram_cache_mb = 256;
 };
 

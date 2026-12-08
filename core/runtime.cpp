@@ -1043,7 +1043,7 @@ void Runtime::Impl::init() {
     // otherwise let them offload with the rest (saves VRAM). Must be set before
     // any load_weights_* call -- and before plan_offload(), which counts the
     // bytes these two decide.
-    model.set_keep_nextn_resident(cfg.use_mtp && model.hparams().has_mtp());
+    model.set_keep_nextn_resident(cfg.use_mtp && model.hparams().has_mtp() && model.hparams().hc_count == 0);
     model.set_embd_q8(cfg.embd_q8);
 
     // ---- Phase B: expert weight offload ----
@@ -1208,8 +1208,21 @@ void Runtime::Impl::init() {
     // them. No backend buffer holds it in any mode.
     {
         NgramTable::Mode m = NgramTable::Mode::DISK;
-        if (!NgramTable::parse_mode(cfg.ngram_mode, m)) {
-            throw std::runtime_error("--ngram: expected off, disk or ram, got '"
+        if (cfg.ngram_mode == "auto") {
+            // Runs after the weights (and a RAM expert tier's pinned copy) are
+            // allocated, so what is left is what the table may have -- with the
+            // same margin the expert tier keeps.
+            if (const ggml_tensor * t = hp.has_ple() ? model.ple_table() : nullptr) {
+                size_t avail = 0, total = 0;
+                host_memory(avail, total);
+                const size_t tbl    = ggml_nbytes(t);
+                const size_t margin = std::max<size_t>(4ull << 30, total / 10);
+                m = avail > 0 && tbl + margin <= avail ? NgramTable::Mode::RAM : NgramTable::Mode::DISK;
+                fprintf(stderr, "ngram: auto -> %s (table %zu MB, %zu MB of RAM available, keeping %zu MB free)\n",
+                        NgramTable::mode_name(m), tbl >> 20, avail >> 20, margin >> 20);
+            }
+        } else if (!NgramTable::parse_mode(cfg.ngram_mode, m)) {
+            throw std::runtime_error("--ngram: expected auto, off, disk or ram, got '"
                                      + cfg.ngram_mode + "'");
         }
         ngram.reset(new NgramTable(model, m, cfg.ngram_cache_mb));
@@ -1308,7 +1321,9 @@ void Runtime::Impl::init() {
         init_cache();   // dynamic per-expert VRAM cache for the decode hot path
     }
     // MTP: main forward exposes its last hidden, drafted by the nextn block
-    capture_hidden = model.hparams().has_mtp();
+    // qwen4exp's nextn block reads the hc-wide residual and has its own head
+    // mixer; that draft path is not built yet, so such a model decodes without it
+    capture_hidden = model.hparams().has_mtp() && model.hparams().hc_count == 0;
     if (capture_hidden) {
         mtp_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
         mtp_hidden.assign(model.hparams().n_embd, 0.0f);
@@ -6124,7 +6139,7 @@ int  Runtime::loops() const     { return ink_ ? ink_->loops() : 0; }
 int  Runtime::max_loops() const { return ink_ ? ink_->max_loops() : 0; }
 bool Runtime::set_loops(int n)  { return ink_ && ink_->set_loops(n); }
 bool Runtime::set_loops_keep(int n) { return ink_ && ink_->set_loops_keep(n); }
-bool Runtime::has_mtp() const { return ink_ ? ink_->has_draft() : impl_->model.hparams().has_mtp(); }
+bool Runtime::has_mtp() const { return ink_ ? ink_->has_draft() : impl_->capture_hidden; }
 void Runtime::generate_mtp(const std::vector<int32_t> & prompt, int max_new, int n_draft,
                            const std::function<bool(int32_t)> & on_token,
                            int32_t * out_pending, bool ckpt_after_prefill) {

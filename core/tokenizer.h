@@ -39,8 +39,12 @@ public:
     bool    chat_wants_bos() const { return add_bos_ || template_bos_; }
     int32_t eos() const { return eos_; }
     int32_t token_to_id(const std::string & tok) const;
+    // Qwen4's chat template: a "Reasoning effort is set to X." system turn
+    // first, <think></think> without newlines, a "tool" role (see build_qwen4_prompt)
+    bool    qwen4_chat() const { return qwen4_chat_; }
 
 private:
+    bool    qwen4_chat_ = false;
     std::unordered_map<std::string, int32_t> token_ids_;     // byte-level token -> id
     std::vector<std::string>                 id_to_token_;
     std::unordered_map<std::string, int>     merge_rank_;    // "A B" -> rank
