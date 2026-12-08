@@ -420,7 +420,7 @@ struct Runtime::Impl {
     // recurrent-state backup (for rolling back a speculative miss)
     ggml_context *        bak_ctx = nullptr;
     ggml_backend_buffer_t bak_buf = nullptr;
-    std::vector<ggml_tensor *> conv_bak, ssm_bak;
+    std::vector<ggml_tensor *> conv_bak, ssm_bak, ple_bak;
 
     // recurrent / KV state (persistent across decode steps)
     ggml_context *        st_ctx = nullptr;
@@ -446,6 +446,9 @@ struct Runtime::Impl {
     // pass would; it is cleared by reset() alongside the KV.
     std::unique_ptr<NgramTable> ngram;
     std::vector<int32_t> ngram_hist;
+    // what restore_states() puts back. Set by each backup_states() caller, at
+    // the point before the batch was hashed (which may precede the backup).
+    std::vector<int32_t> ngram_hist_bak;
     std::vector<int32_t> ngram_rows;    // scratch: n_heads row indices per token
     std::vector<float>   ngram_embd;    // scratch: the gathered rows, F32
 
@@ -495,6 +498,7 @@ struct Runtime::Impl {
     ggml_backend_buffer_t ckpt_buf = nullptr;
     int                   ckpt_T   = 0;
     std::vector<std::vector<ggml_tensor *>> ckpt_conv, ckpt_ssm;   // [t][il]
+    std::vector<std::vector<ggml_tensor *>> ckpt_ple;              // [t][il] PLE conv history
 
     int n_ctx  = 0;
     int n_past = 0;
@@ -848,6 +852,10 @@ struct Runtime::Impl {
                             ggml_tensor * h, ggml_tensor * tok, ggml_tensor * pos, ggml_tensor * mask,
                             int n_kv, int n_tokens = 1,
                             const Runtime::EmbdOverride * ovr = nullptr, int n_ovr = 0);
+    ggml_tensor * build_mtp_hc(ggml_context * ctx, ggml_cgraph * gf,
+                               ggml_tensor * h, ggml_tensor * emb, ggml_tensor * pos,
+                               ggml_tensor * mask, int n_kv, int T);
+    void set_mtp_pos(ggml_tensor * p, int first, int T);
     const std::vector<float> & mtp_draft(int32_t token);
     int32_t mtp_draft_fast(int32_t token, bool need_hidden);   // persistent graph, argmax-only readback
     void mtp_resync(int32_t token);                            // KV-write only (headless, no readback)
@@ -1043,7 +1051,7 @@ void Runtime::Impl::init() {
     // otherwise let them offload with the rest (saves VRAM). Must be set before
     // any load_weights_* call -- and before plan_offload(), which counts the
     // bytes these two decide.
-    model.set_keep_nextn_resident(cfg.use_mtp && model.hparams().has_mtp() && model.hparams().hc_count == 0);
+    model.set_keep_nextn_resident(cfg.use_mtp && model.hparams().has_mtp());
     model.set_embd_q8(cfg.embd_q8);
 
     // ---- Phase B: expert weight offload ----
@@ -1320,13 +1328,12 @@ void Runtime::Impl::init() {
     if (use_expert_offload || ssd_mode) {
         init_cache();   // dynamic per-expert VRAM cache for the decode hot path
     }
-    // MTP: main forward exposes its last hidden, drafted by the nextn block
-    // qwen4exp's nextn block reads the hc-wide residual and has its own head
-    // mixer; that draft path is not built yet, so such a model decodes without it
-    capture_hidden = model.hparams().has_mtp() && model.hparams().hc_count == 0;
+    // MTP: main forward exposes its last hidden, drafted by the nextn block.
+    // On qwen4exp that "hidden" is the whole hc-wide residual (n_embd_hc).
+    capture_hidden = model.hparams().has_mtp();
     if (capture_hidden) {
         mtp_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-        mtp_hidden.assign(model.hparams().n_embd, 0.0f);
+        mtp_hidden.assign(model.hparams().n_embd_hc(), 0.0f);
         init_state_backup();   // MTP reject needs GDN rollback even without the cache
     }
     zero_states();
@@ -2501,6 +2508,15 @@ ggml_tensor * Runtime::Impl::build_ple(ggml_context * ctx, ggml_cgraph * gf, int
     ggml_tensor * tail = ggml_view_2d(ctx, padded, hist, hc_dim, padded->nb[1],
             ggml_row_size(padded->type, n_tokens));
     ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_cont(ctx, tail), ple_conv_state[il]));
+    // verify-mode checkpoints, as for the GDN conv: the state after token t is
+    // the `hist` rows that end at it
+    if (gdn_ckpt == n_tokens && n_tokens > 1) {
+        for (int t = 0; t + 1 < n_tokens; ++t) {
+            ggml_tensor * ck = ggml_view_2d(ctx, padded, hist, hc_dim, padded->nb[1],
+                    ggml_row_size(padded->type, t + 1));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_cont(ctx, ck), ckpt_ple[t][il]));
+        }
+    }
 
     ggml_tensor * conv_out = nullptr;
     ggml_tensor * kernel   = W("blk.%d.ple_conv1d.weight", il);   // [kern, hc_dim]
@@ -2867,11 +2883,15 @@ ggml_cgraph * Runtime::Impl::build_graph(ggml_context * ctx, int n_tokens, int n
         }
     }
 
-    // expose the main stack's last hidden (pre-output-norm) for the MTP module
-    // (hc has no single n_embd-wide "last hidden", but no hc model carries an
-    //  MTP block either, so the two never meet)
-    GGML_ASSERT(!(capture_hidden && hc_on) && "MTP capture is not defined for a hyper-connection residual");
-    if (capture_hidden) {
+    // expose the main stack's last hidden (pre-output-norm) for the MTP module.
+    // With hyper-connections that is the whole wide residual, before the final
+    // mixer: the nextn block normalizes it over all hc streams at once.
+    if (capture_hidden && hc_on) {
+        ggml_tensor * flat = ggml_reshape_2d(ctx, res_hc, n_embd * n_hc, n_tokens);
+        ggml_set_name(flat, "main_hidden");
+        ggml_set_output(flat);
+        ggml_build_forward_expand(gf, flat);
+    } else if (capture_hidden) {
         ggml_set_name(inpL, "main_hidden");
         ggml_set_output(inpL);
         ggml_build_forward_expand(gf, inpL);
@@ -2951,6 +2971,7 @@ ggml_tensor * Runtime::Impl::build_mtp(ggml_context * ctx, ggml_cgraph * gf,
             emb = ggml_set_2d(ctx, emb, ov, emb->nb[1], (size_t) ovr[k].first * emb->nb[1]);
         }
     }
+    if (hp.has_hc()) return build_mtp_hc(ctx, gf, h, emb, pos, mask, n_kv, T);
     ggml_tensor * e   = ggml_mul(ctx, ggml_rms_norm(ctx, emb, eps), W("blk.%d.nextn.enorm.weight", L));
     ggml_tensor * h2  = ggml_reshape_2d(ctx, h, n_embd, T);
     ggml_tensor * hn  = ggml_mul(ctx, ggml_rms_norm(ctx, h2, eps), W("blk.%d.nextn.hnorm.weight", L));
@@ -3008,12 +3029,100 @@ ggml_tensor * Runtime::Impl::build_mtp(ggml_context * ctx, ggml_cgraph * gf,
     return logits;
 }
 
+// qwen4exp's nextn block. `h` is the main stack's wide residual (before the
+// final mixer), [n_embd*hc, T]. It is normalized over all hc streams at once,
+// each stream is paired with the token embedding and projected back to n_embd,
+// and the result is a fresh hc-wide residual that runs one full layer of the
+// main stack's kind (hc mixers around QSA attention and the MoE). The block has
+// its own head mixer in place of the shared output norm.
+ggml_tensor * Runtime::Impl::build_mtp_hc(ggml_context * ctx, ggml_cgraph * gf,
+        ggml_tensor * h, ggml_tensor * emb, ggml_tensor * pos, ggml_tensor * mask,
+        int n_kv, int T) {
+    const auto & hp = model.hparams();
+    const int L           = (int) hp.n_main();
+    const int n_embd      = hp.n_embd;
+    const int n_hc        = (int) hp.hc_count;
+    const int n_head      = (int) hp.head_count(L);
+    const int n_head_kv   = (int) hp.head_count_kv(L);
+    const int n_embd_head = hp.n_embd_head;
+    const float eps       = hp.rms_eps;
+
+    ggml_tensor * hn = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_2d(ctx, h, n_embd * n_hc, T), eps),
+                                W("blk.%d.nextn.hnorm.weight", L));
+    hn = ggml_reshape_3d(ctx, hn, n_embd, n_hc, T);
+    ggml_tensor * e = ggml_mul(ctx, ggml_rms_norm(ctx, emb, eps), W("blk.%d.nextn.enorm.weight", L));
+    e = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, e, n_embd, 1, T), n_embd, n_hc, T, 1);
+    // eh_proj reads [ enorm(emb) ; hnorm(stream) ], the embedding first
+    ggml_tensor * eh = ggml_concat(ctx, e, hn, 0);                                // [2*n_embd, hc, T]
+    ggml_tensor * res_hc = ggml_mul_mat(ctx, W("blk.%d.nextn.eh_proj.weight", L),
+                                        ggml_reshape_2d(ctx, eh, 2 * n_embd, n_hc * T));
+    res_hc = ggml_reshape_3d(ctx, res_hc, n_embd, n_hc, T);
+
+    ggml_tensor * inject = nullptr;
+    ggml_tensor * cur = build_hc_mix(ctx, res_hc,
+            W("blk.%d.hc_attn_norm.weight",   L), W("blk.%d.hc_attn_down.weight",   L),
+            W("blk.%d.hc_attn_up.weight",     L), W("blk.%d.hc_attn_inject.weight", L), &inject);
+
+    // gated attention, as in the main stack's full-attention layers
+    ggml_tensor * Qf = ggml_mul_mat(ctx, W("blk.%d.attn_q.weight", L), cur);    // [2*hd*nh, T]
+    const size_t es = ggml_element_size(Qf);
+    ggml_tensor * Q = ggml_view_3d(ctx, Qf, n_embd_head, n_head, T,
+            es * n_embd_head * 2, es * n_embd_head * 2 * n_head, 0);
+    ggml_tensor * gate = ggml_view_3d(ctx, Qf, n_embd_head, n_head, T,
+            es * n_embd_head * 2, es * n_embd_head * 2 * n_head, es * n_embd_head);
+    gate = ggml_cont_2d(ctx, gate, n_embd_head * n_head, T);
+    ggml_tensor * K = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, W("blk.%d.attn_k.weight", L), cur), n_embd_head, n_head_kv, T);
+    ggml_tensor * V = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, W("blk.%d.attn_v.weight", L), cur), n_embd_head, n_head_kv, T);
+    Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, eps), W("blk.%d.attn_q_norm.weight", L));
+    K = ggml_mul(ctx, ggml_rms_norm(ctx, K, eps), W("blk.%d.attn_k_norm.weight", L));
+    Q = apply_rope(ctx, Q, pos);
+    K = apply_rope(ctx, K, pos);
+    QsaShared qsa;
+    ggml_tensor * m = build_qsa_mask(ctx, gf, L, cur, pos, mask, T, n_kv, n_past, qsa);
+    ggml_tensor * att = build_attn(ctx, gf, L, Q, K, V, m, T, n_kv);   // KV at n_past (= mtp_past)
+    att = ggml_mul(ctx, att, ggml_sigmoid(ctx, gate));
+    cur = ggml_mul_mat(ctx, W("blk.%d.attn_output.weight", L), att);
+
+    res_hc = build_hc_combine(ctx, res_hc, cur, inject);
+    ggml_tensor * ffn_in = build_hc_mix(ctx, res_hc,
+            W("blk.%d.hc_ffn_norm.weight",   L), W("blk.%d.hc_ffn_down.weight",   L),
+            W("blk.%d.hc_ffn_up.weight",     L), W("blk.%d.hc_ffn_inject.weight", L), &inject);
+    ggml_tensor * ff = build_moe(ctx, gf, L, ffn_in, T);
+    res_hc = build_hc_combine(ctx, res_hc, ff, inject);
+
+    // the next chained draft reads this wide residual as its h
+    ggml_tensor * flat = ggml_reshape_2d(ctx, res_hc, n_embd * n_hc, T);
+    ggml_set_name(flat, "mtp_blk_hidden");
+    ggml_set_output(flat);
+    ggml_build_forward_expand(gf, flat);
+
+    if (mtp_headless) return flat;
+
+    cur = build_hc_mix(ctx, res_hc,
+            W("blk.%d.nextn.hc_head_norm.weight", L),
+            W("blk.%d.nextn.hc_head_down.weight", L),
+            W("blk.%d.nextn.hc_head_up.weight",   L), nullptr, nullptr);
+    ggml_tensor * logits = ggml_mul_mat(ctx, out_proj_w(), cur);
+    ggml_set_name(logits, "mtp_logits");
+    ggml_build_forward_expand(gf, logits);
+    return logits;
+}
+
+// Fill an MTP graph's position input for T tokens starting at `first`: every
+// M-RoPE section carries the same (text) position.
+void Runtime::Impl::set_mtp_pos(ggml_tensor * p, int first, int T) {
+    const int n = rope_dim(T);
+    std::vector<int32_t> pos((size_t) n);
+    for (int i = 0; i < n; ++i) pos[(size_t) i] = first + i % T;
+    ggml_backend_tensor_set(p, pos.data(), 0, (size_t) n * sizeof(int32_t));
+}
+
 // Run the MTP block once: draft the token after `token`, advancing MTP KV.
 // The nextn block is kept fully VRAM-resident (even in expert-offload mode), so
 // this single-graph path serves both dense and MoE MTP blocks.
 const std::vector<float> & Runtime::Impl::mtp_draft(int32_t token) {
     const auto & hp = model.hparams();
-    const int n_embd = hp.n_embd;
+    const int n_embd = hp.n_embd_hc();   // the hidden is hc streams wide on qwen4exp
     const int n_kv   = mtp_past + 1;
 
     ggml_init_params gp{};
@@ -3024,7 +3133,7 @@ const std::vector<float> & Runtime::Impl::mtp_draft(int32_t token) {
 
     ggml_tensor * h_in  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd); ggml_set_input(h_in);
     ggml_tensor * t_in  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);      ggml_set_input(t_in);
-    ggml_tensor * p_in  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);      ggml_set_input(p_in);
+    ggml_tensor * p_in  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rope_dim(1)); ggml_set_input(p_in);
     ggml_tensor * m_in  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, 1); ggml_set_input(m_in);
 
     const int saved = n_past;
@@ -3037,10 +3146,11 @@ const std::vector<float> & Runtime::Impl::mtp_draft(int32_t token) {
 
     ggml_backend_tensor_set(h_in, mtp_hidden.data(), 0, n_embd * sizeof(float));
     ggml_backend_tensor_set(t_in, &token, 0, sizeof(int32_t));
-    int32_t pos = mtp_past; ggml_backend_tensor_set(p_in, &pos, 0, sizeof(int32_t));
+    set_mtp_pos(p_in, mtp_past, 1);
     std::vector<ggml_fp16_t> mask(n_kv, ggml_fp32_to_fp16(0.0f));   // all past positions visible
     ggml_backend_tensor_set(m_in, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
 
+    set_qsa_inputs(gf, 1, n_kv, mtp_past);
     if (compute_graph(gf) != GGML_STATUS_SUCCESS)
         throw std::runtime_error("mtp_draft: compute failed");
 
@@ -3063,7 +3173,7 @@ const std::vector<float> & Runtime::Impl::mtp_draft(int32_t token) {
 // only the argmax token (4 bytes) and, when chaining, the block hidden.
 int32_t Runtime::Impl::mtp_draft_fast(int32_t token, bool need_hidden) {
     const auto & hp = model.hparams();
-    const int n_embd = hp.n_embd;
+    const int n_embd = hp.n_embd_hc();   // the hidden is hc streams wide on qwen4exp
     const int want_nkv = std::min(((mtp_past + 1 + KV_BUCKET - 1) / KV_BUCKET) * KV_BUCKET, n_ctx);
 
     if (!backend_mtp) {
@@ -3085,7 +3195,7 @@ int32_t Runtime::Impl::mtp_draft_fast(int32_t token, bool need_hidden) {
         ggml_set_input(h_in); ggml_set_name(h_in, "mtp_h");
         ggml_tensor * t_in = ggml_new_tensor_1d(m_ctx, GGML_TYPE_I32, 1);
         ggml_set_input(t_in); ggml_set_name(t_in, "mtp_tok");
-        ggml_tensor * p_in = ggml_new_tensor_1d(m_ctx, GGML_TYPE_I32, 1);
+        ggml_tensor * p_in = ggml_new_tensor_1d(m_ctx, GGML_TYPE_I32, rope_dim(1));
         ggml_set_input(p_in); ggml_set_name(p_in, "mtp_pos");
         ggml_tensor * m_in = ggml_new_tensor_2d(m_ctx, GGML_TYPE_F16, m_nkv, 1);
         ggml_set_input(m_in); ggml_set_name(m_in, "mtp_mask");
@@ -3112,7 +3222,7 @@ int32_t Runtime::Impl::mtp_draft_fast(int32_t token, bool need_hidden) {
     ggml_tensor * kvix = ggml_graph_get_tensor(m_gf, "inp_kvidx");
     ggml_backend_tensor_set(h_in, mtp_hidden.data(), 0, n_embd * sizeof(float));
     ggml_backend_tensor_set(t_in, &token, 0, sizeof(int32_t));
-    int32_t pos = mtp_past; ggml_backend_tensor_set(p_in, &pos, 0, sizeof(int32_t));
+    set_mtp_pos(p_in, mtp_past, 1);
     int64_t kvidx = mtp_past; ggml_backend_tensor_set(kvix, &kvidx, 0, sizeof(int64_t));
     std::vector<ggml_fp16_t> mask(m_nkv);
     const ggml_fp16_t z = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
@@ -3125,6 +3235,7 @@ int32_t Runtime::Impl::mtp_draft_fast(int32_t token, bool need_hidden) {
     auto pms = [](std::chrono::steady_clock::duration d){ return std::chrono::duration<double, std::milli>(d).count(); };
     auto t1 = pnow();
 
+    set_qsa_inputs(m_gf, 1, m_nkv, mtp_past);
     if (ggml_backend_graph_compute(backend_mtp, m_gf) != GGML_STATUS_SUCCESS)
         throw std::runtime_error("mtp_draft_fast: compute failed");
     auto t2 = pnow();
@@ -3152,7 +3263,7 @@ int32_t Runtime::Impl::mtp_draft_fast(int32_t token, bool need_hidden) {
 // build MTP KV over the prompt during prefill.
 void Runtime::Impl::mtp_resync(int32_t token) {
     const auto & hp = model.hparams();
-    const int n_embd = hp.n_embd;
+    const int n_embd = hp.n_embd_hc();   // the hidden is hc streams wide on qwen4exp
     const int want_nkv = std::min(((mtp_past + 1 + KV_BUCKET - 1) / KV_BUCKET) * KV_BUCKET, n_ctx);
 
     if (!backend_mtp) {
@@ -3174,7 +3285,7 @@ void Runtime::Impl::mtp_resync(int32_t token) {
         ggml_set_input(h_in); ggml_set_name(h_in, "mtp_h");
         ggml_tensor * t_in = ggml_new_tensor_1d(r_ctx, GGML_TYPE_I32, 1);
         ggml_set_input(t_in); ggml_set_name(t_in, "mtp_tok");
-        ggml_tensor * p_in = ggml_new_tensor_1d(r_ctx, GGML_TYPE_I32, 1);
+        ggml_tensor * p_in = ggml_new_tensor_1d(r_ctx, GGML_TYPE_I32, rope_dim(1));
         ggml_set_input(p_in); ggml_set_name(p_in, "mtp_pos");
         ggml_tensor * m_in = ggml_new_tensor_2d(r_ctx, GGML_TYPE_F16, r_nkv, 1);
         ggml_set_input(m_in); ggml_set_name(m_in, "mtp_mask");
@@ -3199,13 +3310,14 @@ void Runtime::Impl::mtp_resync(int32_t token) {
     ggml_tensor * kvix = ggml_graph_get_tensor(r_gf, "inp_kvidx");
     ggml_backend_tensor_set(h_in, mtp_hidden.data(), 0, n_embd * sizeof(float));
     ggml_backend_tensor_set(t_in, &token, 0, sizeof(int32_t));
-    int32_t pos = mtp_past; ggml_backend_tensor_set(p_in, &pos, 0, sizeof(int32_t));
+    set_mtp_pos(p_in, mtp_past, 1);
     int64_t kvidx = mtp_past; ggml_backend_tensor_set(kvix, &kvidx, 0, sizeof(int64_t));
     std::vector<ggml_fp16_t> mask(r_nkv);
     const ggml_fp16_t z = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
     for (int j = 0; j < r_nkv; ++j) mask[j] = (j <= mtp_past) ? z : ninf;
     ggml_backend_tensor_set(m_in, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
 
+    set_qsa_inputs(r_gf, 1, r_nkv, mtp_past);
     if (ggml_backend_graph_compute(backend_mtp, r_gf) != GGML_STATUS_SUCCESS)
         throw std::runtime_error("mtp_resync: compute failed");
     mtp_past += 1;
@@ -3217,7 +3329,7 @@ void Runtime::Impl::mtp_resync(int32_t token) {
 // calls but with a single graph build/submit. `ovr` spans are relative to `toks`.
 void Runtime::Impl::mtp_prefill_batch(const int32_t * toks, const float * hiddens, int T,
                                       const std::vector<Runtime::EmbdOverride> & ovr) {
-    const int n_embd = model.hparams().n_embd;
+    const int n_embd = model.hparams().n_embd_hc();   // the hidden is hc streams wide on qwen4exp
     const int n_kv   = mtp_past + T;
 
     ggml_init_params gp{};
@@ -3228,7 +3340,7 @@ void Runtime::Impl::mtp_prefill_batch(const int32_t * toks, const float * hidden
 
     ggml_tensor * h_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T); ggml_set_input(h_in);
     ggml_tensor * t_in = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);         ggml_set_input(t_in);
-    ggml_tensor * p_in = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);         ggml_set_input(p_in);
+    ggml_tensor * p_in = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rope_dim(T)); ggml_set_input(p_in);
     ggml_tensor * m_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, T);   ggml_set_input(m_in);
 
     const int saved = n_past;
@@ -3247,9 +3359,7 @@ void Runtime::Impl::mtp_prefill_batch(const int32_t * toks, const float * hidden
 
     ggml_backend_tensor_set(h_in, hiddens, 0, (size_t) T * n_embd * sizeof(float));
     ggml_backend_tensor_set(t_in, toks, 0, T * sizeof(int32_t));
-    std::vector<int32_t> pos(T);
-    for (int i = 0; i < T; ++i) pos[i] = mtp_past + i;
-    ggml_backend_tensor_set(p_in, pos.data(), 0, T * sizeof(int32_t));
+    set_mtp_pos(p_in, mtp_past, T);
     std::vector<ggml_fp16_t> mask((size_t) n_kv * T);
     const ggml_fp16_t z = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
     for (int i = 0; i < T; ++i) {
@@ -3263,6 +3373,7 @@ void Runtime::Impl::mtp_prefill_batch(const int32_t * toks, const float * hidden
         if (ov) ggml_backend_tensor_set(ov, ovr[k].data, 0, ggml_nbytes(ov));
     }
 
+    set_qsa_inputs(gf, T, n_kv, mtp_past);
     const ggml_status st = compute_graph(gf);
     ggml_gallocr_free(ga);
     ggml_free(ctx);
@@ -3363,6 +3474,7 @@ void Runtime::Impl::decode_verify(const std::vector<int32_t> & toks) {
     // fast decode graph read a garbage cell -> block table and crash, so fill
     // them here too rather than leave the same hole open.
     set_qsa_inputs(v_gf, n_tokens, v_nkv, n_past);
+    fill_ple_input(v_gf, toks.data(), n_tokens);
 
     if (compute_graph(v_gf) != GGML_STATUS_SUCCESS)
         throw std::runtime_error("decode_verify: compute failed");
@@ -3395,6 +3507,7 @@ void Runtime::Impl::prefill(const std::vector<int32_t> & toks, bool mtp_kv) {
     if (!mtp_kv) { decode(toks); return; }
 
     const int n_embd = model.hparams().n_embd;
+    const int n_hid  = model.hparams().n_embd_hc();   // bh_all row width
     static const bool no_batch_prefill = getenv("QWEN_MTP_NO_BATCH_PREFILL") != nullptr;
 
     // continuation from earlier tokens (cached prefix or a previous chunk):
@@ -3428,11 +3541,11 @@ void Runtime::Impl::prefill(const std::vector<int32_t> & toks, bool mtp_kv) {
                 if (lo < hi) ovr.push_back({ lo - (i + 1), hi - lo,
                                              o.data + (size_t) (lo - o.first) * n_embd });
             }
-            mtp_prefill_batch(&toks[i + 1], bh_all.data() + (size_t) i * n_embd, t, ovr);
+            mtp_prefill_batch(&toks[i + 1], bh_all.data() + (size_t) i * n_hid, t, ovr);
             i += t;
         }
-        mtp_hidden.assign(bh_all.begin() + (size_t) (P - 1) * n_embd,
-                          bh_all.begin() + (size_t) P * n_embd);
+        mtp_hidden.assign(bh_all.begin() + (size_t) (P - 1) * n_hid,
+                          bh_all.begin() + (size_t) P * n_hid);
         bh_all.clear();
         bh_all.shrink_to_fit();
     } else {
@@ -3507,6 +3620,8 @@ void Runtime::Impl::generate_mtp(const std::vector<int32_t> & prompt, int max_ne
         vtoks.push_back(x);
         for (int j = 0; j < K; ++j) vtoks.push_back(drafts[j]);
         auto tv0 = pclk::now();
+        const std::vector<int32_t> hist0 = ngram_hist;   // PLE: tokens before x
+        ngram_hist_bak = hist0;
         if (gdn && !use_ckpt) backup_states();
         decode_verify(vtoks);              // fills vL[0..K], vH[0..K]; n_past += K+1
         ms_verify += msec(pclk::now() - tv0);
@@ -3525,6 +3640,11 @@ void Runtime::Impl::generate_mtp(const std::vector<int32_t> & prompt, int max_ne
         } else if (use_ckpt || (gdn && v_from_batch)) {
             restore_ckpt(a);                   // GDN state after verify token a (= x,d_1..d_a)
             n_past = p + a + 1;                // KV[p..p+a] from verify is valid; drop the rest
+            if (!hist0.empty()) {              // PLE n-gram history up to d_a
+                ngram_hist = hist0;
+                ngram_hist.insert(ngram_hist.end(), vtoks.begin(), vtoks.begin() + a + 1);
+                ngram_hist.erase(ngram_hist.begin(), ngram_hist.end() - hist0.size());
+            }
         } else if (gdn) {
             restore_states();
             n_past = p;
@@ -4702,8 +4822,8 @@ void Runtime::Impl::decode_cached_batch(const int32_t * toks, int n_tokens, bool
     // MTP batched prefill: append every token's final hidden (pre-output-norm)
     if (want_bh_all) {
         const size_t base = bh_all.size();
-        bh_all.resize(base + (size_t) T * n_embd);
-        ggml_backend_tensor_get(h_b, bh_all.data() + base, 0, (size_t) T * n_embd * sizeof(float));
+        bh_all.resize(base + (size_t) T * n_embd * n_hc);
+        ggml_backend_tensor_get(h_b, bh_all.data() + base, 0, (size_t) T * n_embd * n_hc * sizeof(float));
     }
 
     // ---- final norm + output projection (last token only) ----
@@ -4743,14 +4863,23 @@ void Runtime::Impl::decode_cached_batch(const int32_t * toks, int n_tokens, bool
     // matching draft prefix. Full logits are never read back (T x n_vocab
     // floats would dominate the readback cost on large-vocab models).
     if (verify) {
-        vH.assign(T, std::vector<float>(n_embd));
+        const int n_hid = n_embd * n_hc;
+        vH.assign(T, std::vector<float>(n_hid));
         for (int i = 0; i < T; ++i)
-            ggml_backend_tensor_get(h_b, vH[i].data(), (size_t) i * n_embd * sizeof(float), n_embd * sizeof(float));
+            ggml_backend_tensor_get(h_b, vH[i].data(), (size_t) i * n_hid * sizeof(float), n_hid * sizeof(float));
 
         ggml_context * ctx = new_ctx();
         ggml_cgraph * gf = ggml_new_graph_custom(ctx, GRAPH_SIZE, false);
-        ggml_tensor * cur = ggml_rms_norm(ctx, h_b, eps);                        // [n_embd, T]
-        cur = ggml_mul(ctx, cur, out_norm_w());
+        ggml_tensor * cur;
+        if (hc_on) {   // the final mixer is the output norm
+            cur = build_hc_mix(ctx, h_b,
+                    model.tensor("output_hc_norm.weight"),
+                    model.tensor("output_hc_down.weight"),
+                    model.tensor("output_hc_up.weight"), nullptr, nullptr);
+        } else {
+            cur = ggml_rms_norm(ctx, h_b, eps);                                 // [n_embd, T]
+            cur = ggml_mul(ctx, cur, out_norm_w());
+        }
         ggml_tensor * output_w = out_proj_w();
         cur = ggml_mul_mat(ctx, output_w, cur);                                 // [n_vocab, T]
         ggml_tensor * am = ggml_argmax(ctx, cur);                               // [T] i32
@@ -5418,8 +5547,8 @@ const std::vector<float> & Runtime::Impl::decode_cached(int32_t token, const flo
 
     // MTP: expose this token's main hidden (pre-output-norm) for the nextn block.
     if (capture_hidden) {
-        mtp_hidden.resize(n_embd);
-        ggml_backend_tensor_get(p_h, mtp_hidden.data(), 0, n_embd * sizeof(float));
+        mtp_hidden.resize(n_embd * n_hc);
+        ggml_backend_tensor_get(p_h, mtp_hidden.data(), 0, n_embd * n_hc * sizeof(float));
     }
 
     if (prof_dc) {
@@ -5438,12 +5567,16 @@ void Runtime::Impl::init_state_backup() {
     const auto & hp = model.hparams();
     if (!hp.has_recurrent() || bak_buf) return;
     ggml_init_params bp{};
-    bp.mem_size = ggml_tensor_overhead() * hp.n_layer * 2 + 256;
+    bp.mem_size = ggml_tensor_overhead() * hp.n_layer * 3 + 256;
     bp.no_alloc = true;
     bak_ctx = ggml_init(bp);
     conv_bak.assign(hp.n_layer, nullptr);
     ssm_bak.assign(hp.n_layer, nullptr);
+    ple_bak.assign(hp.n_layer, nullptr);
     for (int il = 0; il < (int) hp.n_layer; ++il) {
+        if (ple_conv_state[il])   // the PLE conv history rolls back with the GDN state
+            ple_bak[il] = ggml_new_tensor(bak_ctx, ple_conv_state[il]->type,
+                                          ggml_n_dims(ple_conv_state[il]), ple_conv_state[il]->ne);
         if (!conv_state[il]) continue;
         conv_bak[il] = ggml_new_tensor(bak_ctx, conv_state[il]->type,
                                        ggml_n_dims(conv_state[il]), conv_state[il]->ne);
@@ -5458,6 +5591,7 @@ void Runtime::Impl::init_state_backup() {
 void Runtime::Impl::backup_states() {
     if (!bak_buf) return;
     for (int il = 0; il < (int) model.hparams().n_layer; ++il) {
+        if (ple_bak[il]) ggml_backend_tensor_copy(ple_conv_state[il], ple_bak[il]);
         if (!conv_bak[il]) continue;
         ggml_backend_tensor_copy(conv_state[il], conv_bak[il]);
         if (ssm_bak[il]) ggml_backend_tensor_copy(ssm_state[il], ssm_bak[il]);
@@ -5465,7 +5599,9 @@ void Runtime::Impl::backup_states() {
 }
 void Runtime::Impl::restore_states() {
     if (!bak_buf) return;
+    ngram_hist = ngram_hist_bak;
     for (int il = 0; il < (int) model.hparams().n_layer; ++il) {
+        if (ple_bak[il]) ggml_backend_tensor_copy(ple_bak[il], ple_conv_state[il]);
         if (!conv_bak[il]) continue;
         ggml_backend_tensor_copy(conv_bak[il], conv_state[il]);
         if (ssm_bak[il]) ggml_backend_tensor_copy(ssm_bak[il], ssm_state[il]);
@@ -5481,13 +5617,17 @@ void Runtime::Impl::init_ckpts(int T) {
     if (ckpt_ctx) { ggml_free(ckpt_ctx); ckpt_ctx = nullptr; }
     const int n_layer = (int) hp.n_layer;
     ggml_init_params cp{};
-    cp.mem_size = ggml_tensor_overhead() * (size_t) n_layer * 2 * (T - 1) + 256;
+    cp.mem_size = ggml_tensor_overhead() * (size_t) n_layer * 3 * (T - 1) + 256;
     cp.no_alloc = true;
     ckpt_ctx = ggml_init(cp);
     ckpt_conv.assign(T - 1, std::vector<ggml_tensor *>(n_layer, nullptr));
     ckpt_ssm.assign(T - 1,  std::vector<ggml_tensor *>(n_layer, nullptr));
+    ckpt_ple.assign(T - 1,  std::vector<ggml_tensor *>(n_layer, nullptr));
     for (int t = 0; t + 1 < T; ++t)
         for (int il = 0; il < n_layer; ++il) {
+            if (ple_conv_state[il])
+                ckpt_ple[t][il] = ggml_new_tensor(ckpt_ctx, ple_conv_state[il]->type,
+                        ggml_n_dims(ple_conv_state[il]), ple_conv_state[il]->ne);
             if (!conv_state[il]) continue;
             ckpt_conv[t][il] = ggml_new_tensor(ckpt_ctx, conv_state[il]->type,
                     ggml_n_dims(conv_state[il]), conv_state[il]->ne);
@@ -5502,6 +5642,7 @@ void Runtime::Impl::init_ckpts(int T) {
 
 void Runtime::Impl::restore_ckpt(int t) {
     for (int il = 0; il < (int) model.hparams().n_layer; ++il) {
+        if (ckpt_ple[t][il]) ggml_backend_tensor_copy(ckpt_ple[t][il], ple_conv_state[il]);
         if (!ckpt_conv[t][il]) continue;
         ggml_backend_tensor_copy(ckpt_conv[t][il], conv_state[il]);
         if (ckpt_ssm[t][il]) ggml_backend_tensor_copy(ckpt_ssm[t][il], ssm_state[il]);
@@ -5654,6 +5795,7 @@ const std::vector<float> & Runtime::Impl::decode_cached_fast(int32_t token) {
     ggml_tensor * inp_mask   = ggml_graph_get_tensor(f_gf, "inp_mask");
     ggml_tensor * inp_kvidx  = ggml_graph_get_tensor(f_gf, "inp_kvidx");
     ggml_backend_tensor_set(inp_tokens, &token, 0, sizeof(int32_t));
+    ngram_hist_bak = ngram_hist;   // restore_states() on a speculative miss
     fill_ple_input(f_gf, &token, 1);
     std::vector<int32_t> posv;
     fill_rope_pos(posv, 1, mrope_next);   // generation token: text, sequential
