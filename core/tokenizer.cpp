@@ -87,7 +87,10 @@ Tokenizer::Tokenizer(const Vocab & vocab) {
              :                              Pre::QWEN;
     // llama.cpp clears the BOS for inkling2 whatever the file says
     if (vocab.pre == "inkling2") { bos_ = -1; add_bos_ = false; }
-    ignore_merges_ = pre_ == Pre::LLAMA3;
+    // "qwen4" is Qwen3.5's pre-tokenizer on a tiktoken-encoded vocab: a piece
+    // that is itself a token is taken whole, as in llama.cpp (ignore_merges)
+    ignore_merges_ = pre_ == Pre::LLAMA3 || vocab.pre == "qwen4";
+    qwen4_chat_ = vocab.chat_template.find("Reasoning effort is set to") != std::string::npos;
 
     id_to_token_ = vocab.tokens;
     token_ids_.reserve(vocab.tokens.size());

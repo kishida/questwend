@@ -162,6 +162,146 @@ ChatPrompt build_lfm2_prompt(const Tokenizer & tok,
     return out;
 }
 
+// Qwen4 chat template (hand-coded from the GGUF's jinja):
+//   <|im_start|>system\nReasoning effort is set to {effort}.[\n\n# Tools ...]<|im_end|>\n
+//   <|im_start|>{system|user}\n{content}<|im_end|>\n
+//   <|im_start|>assistant\n<think>{reasoning}</think>{content}{calls}<|im_end|>\n
+//   <|im_start|>tool\n{result}\n<|im_end|>\n
+//   <|im_start|>assistant\n<think>[</think> when effort is off]
+// The effort turn is always there and comes first; a caller's system message is
+// a turn of its own after it. Message text is never trimmed except the
+// assistant's reasoning and content, and a tool result is its own role rather
+// than a <tool_response> inside a user turn. Not reproduced: the template's
+// reordering of tool results by tool_call_id (results are kept in input order).
+ChatPrompt build_qwen4_prompt(const Tokenizer & tok,
+                              const std::vector<ChatMessage> & messages,
+                              const ChatPromptOptions & opts) {
+    const int32_t im_start    = tok.token_to_id("<|im_start|>");
+    const int32_t im_end      = tok.token_to_id("<|im_end|>");
+    const int32_t think_open  = tok.token_to_id("<think>");
+    const int32_t think_close = tok.token_to_id("</think>");
+    const int32_t vis_start   = tok.token_to_id("<|vision_start|>");
+    const int32_t vis_end     = tok.token_to_id("<|vision_end|>");
+    const int32_t image_pad   = tok.token_to_id("<|image_pad|>");
+    if (im_start < 0 || im_end < 0 || think_open < 0 || think_close < 0)
+        throw std::runtime_error("chat: qwen4 vocabulary lacks <|im_start|>/<|im_end|>/<think>");
+
+    std::string effort = opts.effort.empty() ? (opts.reasoning ? "high" : "off") : opts.effort;
+    if (effort == "none") effort = "off";
+    if (effort != "xhigh" && effort != "high" && effort != "low" && effort != "off")
+        throw std::runtime_error("chat: reasoning effort must be xhigh, high, low or off, got " + effort);
+
+    ChatPrompt out;
+    auto & ids = out.ids;
+    auto emit_text = [&](const std::string & s) {
+        if (s.empty()) return;
+        const auto v = tok.encode(s, /*add_bos=*/false, /*parse_special=*/false);
+        ids.insert(ids.end(), v.begin(), v.end());
+    };
+    // template structure: <tool_call> and </tool_call> are control tokens
+    auto emit_markup = [&](const std::string & s) {
+        const auto v = tok.encode(s, /*add_bos=*/false, /*parse_special=*/true);
+        ids.insert(ids.end(), v.begin(), v.end());
+    };
+    auto emit_tok = [&](int32_t t) { ids.push_back(t); };
+    auto emit_content = [&](const ChatMessage & m) {
+        if (m.parts.empty()) { emit_text(m.content); return; }
+        for (const auto & p : m.parts) {
+            if (p.kind == ContentPart::Kind::Text) { emit_text(p.text); continue; }
+            if (vis_start < 0 || image_pad < 0 || vis_end < 0)
+                throw std::runtime_error("chat: model has no vision tokens (<|image_pad|>)");
+            emit_tok(vis_start);
+            ChatPrompt::ImageSpan span;
+            span.first = (int) ids.size();
+            span.count = p.image_index >= 0 && p.image_index < (int) opts.image_tokens.size()
+                       ? opts.image_tokens[(size_t) p.image_index]
+                       : (opts.n_image_tokens > 0 ? opts.n_image_tokens : 1);
+            span.image_index = p.image_index;
+            ids.insert(ids.end(), (size_t) span.count, image_pad);
+            out.image_spans.push_back(span);
+            emit_tok(vis_end);
+        }
+    };
+
+    // ---- the effort turn, with the tool list ----
+    emit_tok(im_start);
+    emit_text("system\nReasoning effort is set to " + effort + ".");
+    if (!opts.tools_json.empty()) {
+        emit_markup("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for (const auto & j : opts.tools_json) emit_text(j + "\n");
+        emit_markup("</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+                    "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+                    "{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    }
+    emit_tok(im_end);
+    emit_text("\n");
+
+    int last_user = -1;
+    for (size_t i = 0; i < messages.size(); ++i)
+        if (messages[i].role == "user") last_user = (int) i;
+
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const auto & m = messages[i];
+        const std::string role = m.role == "developer" ? "system" : m.role;
+        if (role == "system" || role == "user") {
+            if (role == "system" && has_image(m))
+                throw std::runtime_error("chat: system message cannot contain images");
+            emit_tok(im_start);
+            emit_text(role + "\n");
+            emit_content(m);
+            emit_tok(im_end);
+            emit_text("\n");
+        } else if (role == "assistant") {
+            if (has_image(m)) throw std::runtime_error("chat: assistant message cannot contain images");
+            std::string content = flat_text(m), reasoning;
+            if (m.has_reasoning) {
+                reasoning = m.reasoning_content;
+            } else if (content.compare(0, 7, "<think>") == 0 && content.find("</think>") != std::string::npos) {
+                // a reply echoed back with its reasoning inline
+                const size_t c = content.find("</think>");
+                reasoning = content.substr(7, c - 7);
+                content   = content.substr(c + 8);
+            }
+            if (!opts.preserve_thinking && (int) i < last_user) reasoning.clear();
+            emit_tok(im_start);
+            emit_text("assistant\n");
+            emit_tok(think_open);
+            emit_text(trim_ws(reasoning));
+            emit_tok(think_close);
+            emit_text(trim_ws(content));
+            for (const auto & tc : m.tool_calls) {
+                emit_markup("<tool_call>");
+                std::string s = "\n<function=" + tc.name + ">\n";
+                for (const auto & arg : tc.arguments)
+                    s += "<parameter=" + arg.first + ">\n" + arg.second + "\n</parameter>\n";
+                emit_text(s + "</function>\n");
+                emit_markup("</tool_call>");
+            }
+            emit_tok(im_end);
+            emit_text("\n");
+        } else if (role == "tool") {
+            emit_tok(im_start);
+            emit_text("tool\n");
+            emit_content(m);
+            emit_text("\n");
+            emit_tok(im_end);
+            emit_text("\n");
+        } else {
+            throw std::runtime_error("chat: unexpected message role '" + m.role + "'");
+        }
+    }
+
+    if (opts.add_generation_prompt) {
+        out.gen_prompt_begin = (int) ids.size();
+        emit_tok(im_start);
+        emit_text("assistant\n");
+        emit_tok(think_open);
+        if (effort == "off") emit_tok(think_close);
+    }
+    return out;
+}
+
 } // namespace
 
 // Inkling 2 chat template (hand-coded from the GGUF's jinja):
@@ -334,6 +474,7 @@ ChatPrompt build_qwen_prompt(const Tokenizer & tok,
                              const ChatPromptOptions & opts) {
     if (chat_format(tok).lfm2) return build_lfm2_prompt(tok, messages, opts);
     if (chat_format(tok).inkling) return build_inkling_prompt(tok, messages, opts);
+    if (tok.qwen4_chat()) return build_qwen4_prompt(tok, messages, opts);
 
     const int32_t im_start    = tok.token_to_id("<|im_start|>");
     const int32_t im_end      = tok.token_to_id("<|im_end|>");

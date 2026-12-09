@@ -22,7 +22,7 @@ struct CommonOptions {
     bool        force_cpu = false;          // --cpu
     std::string cache_profile;              // --cache-profile
     std::string mmproj_path;                // --mmproj
-    std::string ngram_mode = "disk";        // --ngram off|disk|ram
+    std::string ngram_mode = "auto";        // --ngram auto|off|disk|ram
     size_t      ngram_cache_mb = 256;       // --ngram-cache <MB>
     bool        reasoning = true;           // --reasoning on|off
     bool        use_mtp = false;            // --mtp

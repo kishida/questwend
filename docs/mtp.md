@@ -319,6 +319,36 @@ SSD 階層の plain prefill も同じバッチチャンク経路がデフォル�
 
 ---
 
+## 4.9 Qwen4-35B-A3B（qwen4exp, hyper-connection の nextn ブロック）
+
+Qwen4 の nextn（blk.40）は llama.cpp の `graph_mtp` に合わせて組んでいる:
+
+- 入力の hidden は hc 本ぶん（n_embd × hc = 2048 × 4 = 8192）。本体側は最後の `res_hc` を
+  平坦化して `main_hidden` としてキャプチャし、`mtp_hidden` / `bh_all` もこの幅で持つ。
+- hnorm は 8192 全体で RMS、enorm(emb) を hc 回繰り返して concat → eh_proj → `res_hc`。
+- 層の中身は本体と同じ: hc_attn mix → gated attention（QSA マスク込み、M-RoPE 位置）→
+  hc combine → hc_ffn mix → MoE → hc combine。平坦化した `res_hc` が次の draft の hidden。
+- ヘッドは `nextn.hc_head_{norm,down,up}` の hc mix → `output.weight`。
+
+巻き戻しで PLE 層の状態も戻す必要がある: `ple_conv_state` を GDN checkpoint / state backup と
+一緒に保存・復元し、ホスト側の n-gram 履歴（`ngram_hist`）は verify 前に退避して、受理した
+トークンまで進め直す。
+
+実測（RTX 4060 Ti, ctx=30000, `--ngram ram`, n=200, 速度はプレフィル込み）:
+
+| 構成 | plain | `--draft 1` | `--draft 2` | `--draft 3` |
+|---|---|---|---|---|
+| UD-IQ2_XS（全量常駐） | 50.7 | 58.7（91%） | **62.3**（82%, 2.62 tok/forward） | 56.4（54%） |
+| UD-Q4_K_XL（experts 20.4GB を RAM） | 23.9 | 19.6（90%） | 21.0（88%） | — |
+
+RAM 階層では受理率が高くても verify の追加 expert 読み込みで相殺され、得はない（§4 と同じ構造）。
+
+**ロスレスではない**: Qwen4 では MTP 出力が plain と途中から分かれる。`QWEN_MTP_NOACCEPT=1`
+（受理ゼロ = 純 verify）でも同じ位置で分かれるので、巻き戻しではなくバッチ verify と
+1 トークンデコードの数値差（僅差トークンの入れ替わり）が原因。
+
+---
+
 ## 5. 使い方
 
 ```bash

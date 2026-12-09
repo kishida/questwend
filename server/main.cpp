@@ -1490,6 +1490,16 @@ int main(int argc, char ** argv) {
         bool reasoning = reasoning_default;
         if (body.contains("reasoning")) reasoning = body["reasoning"].get<bool>();
         else if (body.contains("enable_thinking")) reasoning = body["enable_thinking"].get<bool>();
+        // OpenAI's reasoning_effort; Qwen4 renders it (xhigh/high/low/off), "none"
+        // or "off" turns thinking off on every model
+        std::string effort;
+        if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
+            effort = body["reasoning_effort"].get<std::string>();
+            if (effort == "none" || effort == "off") { effort = "off"; reasoning = false; }
+            else if (!body.contains("reasoning") && !body.contains("enable_thinking")) reasoning = true;
+            if (!reasoning) effort = "off";
+            if (effort != "off" && effort != "xhigh" && effort != "high" && effort != "low") effort.clear();
+        }
 
         // ---- parse messages (text / images / tool calls) and build the prompt ----
         std::vector<std::vector<uint8_t>> images;
@@ -1497,6 +1507,7 @@ int main(int argc, char ** argv) {
         std::map<std::string, int> pkind;   // "tool\x1fparam" -> 1 if schema type "string"
         ChatPromptOptions copts;
         copts.reasoning = reasoning;
+        copts.effort    = effort;
         // keep past <think> blocks so the re-rendered history tokenizes
         // identically to what was generated -> the prompt prefix cache hits
         copts.preserve_thinking = true;

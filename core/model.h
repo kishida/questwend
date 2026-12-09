@@ -408,6 +408,7 @@ private:
 
     void load_hparams();
     void load_qwen4exp_hparams(const std::string & arch);
+    void split_merged_rows();
     void load_inkling2_hparams(const std::string & arch);
     void load_vocab();
 

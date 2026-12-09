@@ -2,9 +2,9 @@
 
 *English | [日本語](README.ja.md)*
 
-A from-scratch inference engine for Qwen3 / Qwen3.5 / Qwen3.6, built on vendored ggml.
+A from-scratch inference engine for Qwen3 / Qwen3.5 / Qwen3.6 / Qwen4, built on vendored ggml.
 
-- **Architectures**: `qwen3` (dense), `qwen3moe` (MoE), `qwen35` / `qwen35moe` (Gated DeltaNet hybrid), `qwen3next`, `qwen4exp` (Qwen3.8-Flash-Next: hyper-connections + QSA + a PLE n-gram embedding), `lfm2` / `lfm2moe` (LiquidAI LFM2 / LFM2.5: short-convolution + GQA hybrid; the model always reasons, so `--reasoning off` has no effect on it)
+- **Architectures**: `qwen3` (dense), `qwen3moe` (MoE), `qwen35` / `qwen35moe` (Gated DeltaNet hybrid), `qwen3next`, `qwen4exp` (Qwen4-35B-A3B and Qwen3.8-Flash-Next: hyper-connections + QSA + a PLE n-gram embedding; Qwen4's MTP block and `reasoning_effort` are supported), `lfm2` / `lfm2moe` (LiquidAI LFM2 / LFM2.5: short-convolution + GQA hybrid; the model always reasons, so `--reasoning off` has no effect on it)
 - **Backends**: CUDA (Windows/Linux), Metal (macOS), HIP/ROCm (AMD, untested), CPU fallback
 - **Features**:
   - MoE expert offloading (**RAM tier** / **SSD tier**) with a dynamic VRAM expert cache
@@ -191,9 +191,11 @@ qw-cli -m moe.gguf -p "..." -n 128 --cache-profile hot.prof
     `auto`) means `auto`, with a warning.
 - `--experts-ram` / `--experts-ssd`: **deprecated** spellings of `--experts ram` /
   `--experts ssd`. Still accepted, with a warning pointing at the new form.
-- `--ngram <off|disk|ram>`: where qwen4exp keeps its n-gram embedding table (default `disk`).
-  It is 26.8 GB in Qwen3.8-Flash-Next and **never goes on the GPU in any mode**.
-  `off` skips the module entirely -- it is a gated additive branch onto the residual,
+- `--ngram <auto|ram|disk|off>`: where qwen4exp keeps its n-gram embedding table (default `auto`).
+  It is 10.7 GB in Qwen4-35B-A3B and 26.8 GB in Qwen3.8-Flash-Next, and **never goes on the GPU in
+  any mode**. `auto` picks `ram` when the table fits in the RAM left after the weights and a RAM
+  expert tier (with the expert tier's margin), `disk` otherwise; the choice is logged at startup.
+  `disk` reads ~n_heads random rows per token, so it is slow from a HDD. `off` skips the module entirely -- it is a gated additive branch onto the residual,
   so the stack still runs. `--ngram-cache <MB>` sizes the host cache for `disk` (default 256).
 - `--cache-profile <file>`: persist the hot-expert frequency profile. **On the same or a similar
   workload the hit rate reaches ~100%, streaming essentially disappears and throughput jumps.**
@@ -272,6 +274,12 @@ qw-cli -m model-MTP.gguf -p "..." -n 128 --mtp --draft 2  # look ahead 2 tokens 
 - When compute-bound (whole model resident in VRAM), `--draft 2`-`3` gives roughly **+30%** over plain
   (27B Q2, ctx=2000: 18.2 → 24.2 tok/s). It is a loss when offloading (fetch-bound).
   Details in [`docs/mtp.md`](docs/mtp.md).
+- Qwen4-35B-A3B (its nextn block is in the regular unsloth GGUFs): UD-IQ2_XS resident on a 4060 Ti,
+  ctx=30000: 50.7 → 62.3 tok/s with `--draft 2` (82% accepted, prefill included). With the experts
+  in RAM (UD-Q4_K_XL) it gives nothing (23.9 vs 21.0). On Qwen4 the output is not bit-identical to
+  plain decoding: the batched verify differs numerically from single-token decode and flips
+  near-tied tokens, so the two diverge after a while (both are fine; `QWEN_MTP_NOACCEPT=1` diverges
+  at the same place).
 
 ---
 
@@ -320,6 +328,8 @@ Open `http://<host>:<port>/` for the chat UI (shows TTFT / tok/s / prefill tok/s
 > OOM. For text-only use, `--no-mmproj` returns that memory to the expert cache.
 > For tool calling, pass `tools` and `<tool_call>` output is converted to OpenAI `tool_calls`
 > (`finish_reason: "tool_calls"`). `role:"tool"` response messages are supported.
+> OpenAI's `reasoning_effort` is accepted: `"none"` / `"off"` turns thinking off on every model, and
+> Qwen4 renders `xhigh` / `high` / `low` into its prompt (the default is `high`).
 
 > MTP keeps the nextn block resident in VRAM from model load, so it is a **server startup flag**, not a
 > per-request option. Both streaming and non-streaming work. **MTP is greedy-only**: a request's
@@ -463,7 +473,8 @@ Not normally needed — for profiling, A/B checks and troubleshooting.
   (zero copy).
 - The chat template implements logic equivalent to the official Qwen3.6 template directly (no jinja
   engine). It covers tools, `<think>` splitting, image placeholders and reasoning on/off. Video input
-  is not supported.
+  is not supported. Qwen4's template (a reasoning-effort system turn, a `tool` role) is built the same
+  way.
 - Prefill is batched (for plain decoding, MTP and SSD offloading alike). MTP prefill captures every
   token's hidden state in one main forward pass and builds the nextn KV in a batch too, so image +
   MTP works together.
