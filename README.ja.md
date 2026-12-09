@@ -2,9 +2,9 @@
 
 *[English](README.md) | 日本語*
 
-Qwen3 / Qwen3.5 / Qwen3.6 をスクラッチ実装した推論エンジン（vendored ggml の上に構築）。
+Qwen3 / Qwen3.5 / Qwen3.6 / Qwen4 をスクラッチ実装した推論エンジン（vendored ggml の上に構築）。
 
-- **対応アーキテクチャ**: `qwen3`（dense）, `qwen3moe`（MoE）, `qwen35` / `qwen35moe`（Gated DeltaNet ハイブリッド）, `qwen3next`, `qwen4exp`（Qwen3.8-Flash-Next: hyper-connection + QSA + PLE n-gram 埋め込み）, `lfm2` / `lfm2moe`（LiquidAI LFM2 / LFM2.5: short convolution + GQA ハイブリッド。モデルが常に推論ブロックを出すため `--reasoning off` は効きません）
+- **対応アーキテクチャ**: `qwen3`（dense）, `qwen3moe`（MoE）, `qwen35` / `qwen35moe`（Gated DeltaNet ハイブリッド）, `qwen3next`, `qwen4exp`（Qwen4-35B-A3B と Qwen3.8-Flash-Next: hyper-connection + QSA + PLE n-gram 埋め込み。Qwen4 の MTP ブロックと `reasoning_effort` に対応）, `lfm2` / `lfm2moe`（LiquidAI LFM2 / LFM2.5: short convolution + GQA ハイブリッド。モデルが常に推論ブロックを出すため `--reasoning off` は効きません）
 - **バックエンド**: CUDA（Windows/Linux）, Metal（macOS）, HIP/ROCm（AMD, 未検証）, CPU フォールバック
 - **主な機能**:
   - MoE エキスパートのオフロード（**RAM 階層** / **SSD 階層**）＋動的 VRAM エキスパートキャッシュ
@@ -184,8 +184,11 @@ qw-cli -m moe.gguf -p "..." -n 128 --cache-profile hot.prof
     警告を出して `auto` になる。
 - `--experts-ram` / `--experts-ssd`: `--experts ram` / `--experts ssd` の**非推奨**の書き方。
   引き続き受け付けるが、新しい書き方を促す警告が出る。
-- `--ngram <off|disk|ram>`: qwen4exp の n-gram 埋め込みテーブルの置き場（既定 `disk`）。
-  Qwen3.8-Flash-Next では 26.8 GB あり、**どのモードでも GPU には載せない**。
+- `--ngram <auto|ram|disk|off>`: qwen4exp の n-gram 埋め込みテーブルの置き場（既定 `auto`）。
+  Qwen4-35B-A3B では 10.7 GB、Qwen3.8-Flash-Next では 26.8 GB あり、**どのモードでも GPU には載せない**。
+  `auto` は重みと RAM 階層のエキスパートを置いた残りの RAM に（エキスパート階層と同じ余裕を見て）
+  収まれば `ram`、収まらなければ `disk`（選択は起動ログに出る）。`disk` は 1 トークンあたり
+  約 n_heads 回のランダム読み出しになるので HDD では遅い。
   `off` はモジュールごとスキップする（残差へのゲート付き加算ブランチなので、外してもスタックは動く）。
   `disk` のホストキャッシュ量は `--ngram-cache <MB>`（既定 256）。
 - `--cache-profile <file>`: ホットエキスパートの頻度プロファイルを永続化。**同一/類似ワークロードで hit 率が ~100% になり、ストリーミングがほぼ消えて大幅高速化**。
@@ -260,6 +263,11 @@ qw-cli -m model-MTP.gguf -p "..." -n 128 --mtp --draft 2  # 2 トークン先読
 - 計算律速（モデル全量 VRAM 常駐）では `--draft 2`〜`3` で plain 比 **+30%程度**
   （27B Q2, ctx=2000: 18.2 → 24.2 tok/s）。オフロード（fetch 律速）では不利。
   詳細は [`docs/mtp.md`](docs/mtp.md)。
+- Qwen4-35B-A3B（nextn ブロックは unsloth の通常の GGUF に入っている）: UD-IQ2_XS を 4060 Ti に
+  全量常駐、ctx=30000 で 50.7 → 62.3 tok/s（`--draft 2`、受理率 82%、プレフィル込み）。
+  エキスパートを RAM に置く UD-Q4_K_XL では効果なし（23.9 vs 21.0）。Qwen4 では出力が通常デコードと
+  ビット一致しない: バッチ verify と 1 トークンデコードの数値差で僅差のトークンが入れ替わり、
+  途中から分かれる（どちらも正常な出力。`QWEN_MTP_NOACCEPT=1` でも同じ位置で分かれる）。
 
 ---
 
@@ -303,6 +311,7 @@ qw-server -m model.gguf --host 0.0.0.0 --port 8080 --vram-budget 15
 > 画像は OpenAI 形式（`content` 配列の `image_url` に base64 data URI）で受け付け。ブラウザ UI にも 📎 ボタンあり。MTP 有効時もそのまま画像入力可。
 > mmproj をロードすると vision tower の GPU 使用分（重み + 計算バッファ; 起動時にログ表示）が `--vram-budget` から自動で差し引かれる。Metal の作業セット上限いっぱいに budget を張っていても OOM しない。テキストのみで使うときは `--no-mmproj` でその分を expert キャッシュに戻せる。
 > tool calling は `tools` を渡すと `<tool_call>` 出力を OpenAI の `tool_calls` に変換して返す（`finish_reason: "tool_calls"`）。`role:"tool"` の応答メッセージにも対応。
+> OpenAI の `reasoning_effort` を受け付ける。`"none"` / `"off"` はどのモデルでも thinking を切り、Qwen4 では `xhigh` / `high` / `low` をプロンプトに反映する（既定 `high`）。
 
 > MTP はモデルロード時に nextn ブロックを VRAM 常駐させるため、リクエスト単位ではなく**サーバー起動フラグ**で指定します。ストリーミング/非ストリーミングの両方に対応。**MTP は greedy デコード専用**: リクエストの `temperature` / `top_p` / `top_k` は無視され、常に temp=0 相当の出力になります（起動ログにも明示）。サンプリングが必要な場合は `--mtp` なしで起動してください。
 
@@ -402,5 +411,5 @@ qw-cli -m Qwen3.5-122B-A10B-00001-of-00005.gguf -p "..." --vram-budget 40
 - CUDA グラフ / Flash Attention は CUDA ビルドで既定有効。
 - `--cache-profile` は CLI では実行のたびに上書き保存される（サーバーは読み込みのみ）。アクセスパターンの異なる実行（MTP と plain 等）を混ぜるとプロファイルが汚れるので、ベスト状態のファイルをコピーして固定する運用を推奨。
 - ユニファイドメモリ（Apple Silicon）では SSD 階層のミスをスロット実メモリへ直接 `pread` する（ゼロコピー）。
-- チャットテンプレートは Qwen3.6 公式テンプレート等価のロジックを直接実装（jinja エンジンは不使用）。tools・`<think>` 分割・画像プレースホルダ・reasoning on/off に対応。動画入力は未対応。
+- チャットテンプレートは Qwen3.6 公式テンプレート等価のロジックを直接実装（jinja エンジンは不使用）。tools・`<think>` 分割・画像プレースホルダ・reasoning on/off に対応。動画入力は未対応。Qwen4 のテンプレート（reasoning effort の system ターン、`tool` ロール）も同様に直接実装。
 - prefill はバッチ実行（通常デコード・MTP・SSD オフロードとも）。MTP の prefill はメイン一括 forward で全トークンの hidden を取得し、nextn KV もバッチ構築するため、画像 + MTP の併用も可。
