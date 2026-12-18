@@ -1,1 +1,2 @@
-Vendored from https://github.com/ggml-org/llama.cpp ggml/ at commit 7e960f40fb0bd2eede76406f807d6bc3f7aa339c
+Vendored from https://github.com/ggml-org/llama.cpp ggml/ at commit 418fe97b55 (upstream, after "model : Inkling 2 Mini" #32694)
+plus the CUDA branches inkperf-* of https://github.com/unslothai/llama.cpp merged on top (2026-11-22)
