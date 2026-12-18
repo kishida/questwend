@@ -16,8 +16,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <map>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace questwend {
@@ -57,6 +59,18 @@ struct NemoEngine::Impl {
     std::vector<float>   logits;
     std::function<void(int, int)> progress_cb;
     std::vector<uint8_t> meta_buf;   // graph metadata, reused (see forward)
+    // The last one-token decode graph, kept allocated: the next decode with the
+    // same shape only sets its inputs and computes it again (as llama.cpp's
+    // graph reuse). Any other graph resets the scheduler and bumps sched_epoch.
+    struct Kept {
+        ggml_context * ctx = nullptr;
+        ggml_cgraph * gf = nullptr;
+        ggml_tensor * inp_tok = nullptr, * mask = nullptr, * kv_idx = nullptr, * out = nullptr;
+        int n_kv = 0, attn_mode = -1;
+        bool idx_on = false, ok = false;
+        uint64_t epoch = 0;
+    } kept;
+    uint64_t sched_epoch = 0;
     std::vector<Runtime::EmbdOverride> ovr;   // image embeddings for the next decode / prefill
 
     // ---- forward outputs beyond the last token's logits ----
@@ -136,6 +150,7 @@ struct NemoEngine::Impl {
 };
 
 NemoEngine::Impl::~Impl() {
+    if (kept.ctx) ggml_free(kept.ctx);
     if (sched) ggml_backend_sched_free(sched);
     if (st_buf) ggml_backend_buffer_free(st_buf);
     if (st_ctx) ggml_free(st_ctx);
@@ -355,7 +370,7 @@ ggml_tensor * NemoEngine::Impl::hc_read(Gr & g, ggml_tensor * w, ggml_tensor * n
 void NemoEngine::Impl::hc_write(Gr & g, ggml_tensor * mix, ggml_tensor * w, ggml_tensor * update) {
     ggml_context * ctx = g.ctx;
     ggml_tensor * w2 = ggml_reshape_2d(ctx, w, 1, n_stream);
-    ggml_tensor * u  = ggml_reshape_2d(ctx, ggml_cont(ctx, update), 1, (int64_t) n_embd * g.T);
+    ggml_tensor * u  = ggml_reshape_2d(ctx, ggml_is_contiguous(update) ? update : ggml_cont(ctx, update), 1, (int64_t) n_embd * g.T);
     g.streams = ggml_add(ctx, ggml_mul_mat(ctx, mix, g.streams), ggml_mul_mat(ctx, w2, u));
 }
 
@@ -473,15 +488,18 @@ ggml_tensor * NemoEngine::Impl::gdp(Gr & g, int il, ggml_tensor * x) {
 
     ggml_tensor * s_in = ggml_reshape_4d(ctx, ssm_l[il], d, d, h, 1);
     ggml_tensor * res = ggml_gated_delta_net(ctx,
-            ggml_reshape_4d(ctx, ggml_cont(ctx, q), d, h, (int64_t) T * r, 1),
-            ggml_reshape_4d(ctx, ggml_cont(ctx, k), d, h, (int64_t) T * r, 1),
-            ggml_reshape_4d(ctx, ggml_cont(ctx, value), d, h, (int64_t) T * r, 1),
-            ggml_reshape_4d(ctx, ggml_cont(ctx, gate), 1, h, (int64_t) T * r, 1),
+            // (all contiguous already: pad and norm results)
+            ggml_reshape_4d(ctx, q, d, h, (int64_t) T * r, 1),
+            ggml_reshape_4d(ctx, k, d, h, (int64_t) T * r, 1),
+            ggml_reshape_4d(ctx, value, d, h, (int64_t) T * r, 1),
+            ggml_reshape_4d(ctx, gate, 1, h, (int64_t) T * r, 1),
             ggml_reshape_4d(ctx, beta, 1, h, (int64_t) T * r, 1), s_in, /*K=*/snap ? (int64_t) T * r : 1);
     const size_t fs = ggml_element_size(res);
     const size_t scores = (size_t) d * h * T * r * fs, slot = (size_t) d * d * h * fs;
-    ggml_tensor * new_state = ggml_view_4d(ctx, res, d, d, h, 1, d * fs, (size_t) d * d * fs, slot, scores);
-    ggml_build_forward_expand(g.gf, ggml_cpy(ctx, new_state, ssm_l[il]));
+    // flat views on both sides: the shape Metal's GATED_DELTA_NET + CPY fusion
+    // matches, which then writes the state straight into the cache
+    const int64_t D = (int64_t) d * d * h;
+    ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ggml_view_1d(ctx, res, D, scores), ggml_view_1d(ctx, ssm_l[il], D, 0)));
     if (snap) {
         // slot s is the state s kernel steps back, so the state after token j is
         // slot (T-1-j)*r; ssm_hist row k holds the one after token T-2-k
@@ -509,10 +527,11 @@ ggml_tensor * NemoEngine::Impl::moe(Gr & g, int il, ggml_tensor * x, ggml_tensor
     ggml_tensor * logits = ggml_mul_mat(ctx, W("blk.%d.ffn_gate_inp.weight", il), routed);   // [n_exp, T]
     ggml_tensor * latent = ggml_mul_mat(ctx, W("blk.%d.ffn_latent_down.weight", il), routed); // [L, T]
 
-    ggml_tensor * probs = ggml_sigmoid(ctx, logits);
-    ggml_tensor * sel_p = ggml_add(ctx, np.bias_on_logits ? logits : probs, W("blk.%d.exp_probs_b.bias", il));
-    ggml_tensor * sel   = ggml_argsort_top_k(ctx, sel_p, n_used);                                // [n_used, T]
-    ggml_tensor * wts   = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_exp, T), sel);     // [1, n_used, T]
+    ggml_tensor * probs  = ggml_sigmoid(ctx, logits);
+    ggml_tensor * probs3 = ggml_reshape_3d(ctx, probs, 1, n_exp, T);   // before the add: the order the backends' fused router matches
+    ggml_tensor * sel_p  = ggml_add(ctx, np.bias_on_logits ? logits : probs, W("blk.%d.exp_probs_b.bias", il));
+    ggml_tensor * sel    = ggml_argsort_top_k(ctx, sel_p, n_used);                                // [n_used, T]
+    ggml_tensor * wts    = ggml_get_rows(ctx, probs3, sel);                                       // [1, n_used, T]
     if (hp.expert_weights_norm) {
         ggml_tensor * w2  = ggml_reshape_2d(ctx, wts, n_used, T);
         ggml_tensor * sum = ggml_clamp(ctx, ggml_sum_rows(ctx, w2), 6.103515625e-5f, INFINITY);
@@ -520,6 +539,8 @@ ggml_tensor * NemoEngine::Impl::moe(Gr & g, int il, ggml_tensor * x, ggml_tensor
     }
     if (hp.expert_weights_scale != 0.0f && hp.expert_weights_scale != 1.0f)
         wts = ggml_scale(ctx, wts, hp.expert_weights_scale);
+    // the router's nodes back to back in the graph, so Metal / CUDA fuse them into one kernel
+    ggml_build_forward_expand(g.gf, wts);
 
     ggml_tensor * up = ggml_mul_mat_id(ctx, W("blk.%d.ffn_up_exps.weight", il),
                                        ggml_reshape_3d(ctx, latent, L, 1, T), sel);             // [F, n_used, T]
@@ -541,7 +562,40 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
     if (n_past + T > n_ctx) throw std::runtime_error("nemochonk: context overflow");
     using clk = std::chrono::steady_clock;
     static const bool prof = getenv("NEMO_PROF") != nullptr;
+    static const bool no_reuse = getenv("NEMO_NO_REUSE") != nullptr;
     const auto t0 = clk::now();
+
+    bool has_ovr = false;
+    for (const auto & o : ovr) has_ovr |= o.first < base + T && o.first + o.count > base;
+    const int  n_kv_now = std::min(pad_to(n_past + T, KV_PAD), n_ctx);
+    const bool idx_on   = n_past + T > (int) np.idx_top_k;
+    const bool reusable = T == 1 && want_logits && !fw_hidden && !fw_all_logits && !fw_snap && !has_ovr && !prof && !no_reuse;
+    if (reusable && kept.ok && kept.epoch == sched_epoch && kept.n_kv == n_kv_now && kept.idx_on == idx_on &&
+        kept.attn_mode == attn_mode) {
+        Gr g;
+        g.T = 1; g.n_kv = n_kv_now; g.pos0 = n_past; g.mask = kept.mask; g.kv_idx = kept.kv_idx;
+        static const bool rt = getenv("NEMO_REUSE_TIME") != nullptr;
+        const auto r0 = clk::now();
+        ggml_backend_tensor_set(kept.inp_tok, toks, 0, sizeof(int32_t));
+        set_graph_inputs(g);
+        const auto r1 = clk::now();
+        if (ggml_backend_sched_graph_compute(sched, kept.gf) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("nemochonk: graph compute failed");
+        if (rt) ggml_backend_sched_synchronize(sched);
+        const auto r2 = clk::now();
+        logits.resize((size_t) hp.n_vocab);
+        ggml_backend_tensor_get(kept.out, logits.data(), 0, logits.size() * sizeof(float));
+        if (rt) {
+            auto ms = [](clk::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+            fprintf(stderr, "[nemo reuse] inputs %.3f compute %.3f logits %.3f ms\n", ms(r1 - r0), ms(r2 - r1), ms(clk::now() - r2));
+        }
+        n_past += 1;
+        kv_toks.push_back(toks[0]);
+        return;
+    }
+    if (kept.ctx) { ggml_free(kept.ctx); kept.ctx = nullptr; }   // its metadata lives in meta_buf
+    kept.ok = false;
+
     Gr g;
     g.T    = T;
     g.n_kv = std::min(pad_to(n_past + T, KV_PAD), n_ctx);
@@ -630,8 +684,19 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
         ggml_build_forward_expand(g.gf, g.streams);
     }
 
+    if (prof && getenv("NEMO_PROF")[0] == '5' && T == 1) {
+        // NEMO_PROF=5: how many nodes of each op a one-token graph has
+        std::map<std::string, int> hist;
+        for (int i = 0; i < ggml_graph_n_nodes(g.gf); ++i) {
+            ggml_tensor * nd = ggml_graph_node(g.gf, i);
+            if (nd->op == GGML_OP_VIEW || nd->op == GGML_OP_RESHAPE || nd->op == GGML_OP_PERMUTE || nd->op == GGML_OP_TRANSPOSE) continue;
+            ++hist[ggml_op_desc(nd)];
+        }
+        for (auto & e : hist) fprintf(stderr, "[nemo ops] %-20s %d\n", e.first.c_str(), e.second);
+    }
     const auto t1 = clk::now();
     ggml_backend_sched_reset(sched);
+    ++sched_epoch;
     if (!ggml_backend_sched_alloc_graph(sched, g.gf)) {
         ggml_free(ctx);
         throw std::runtime_error("nemochonk: cannot allocate the compute graph");
@@ -668,8 +733,36 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
             return true;
         }, &sp);
     }
+    // NEMO_PROF=4: time every node (synchronizing after each), summed by op and weight
+    struct OpProf {
+        clk::time_point last;
+        std::vector<std::pair<std::string, double>> acc;
+        std::unordered_map<std::string, size_t> at;
+    } op{};
+    static int op_prof_left[2] = { 1, 1 };   // first decode and first prefill only
+    const bool op_prof = prof && getenv("NEMO_PROF")[0] == '4' && op_prof_left[T > 1 ? 1 : 0]-- > 0;
+    if (op_prof) {
+        ggml_backend_sched_set_eval_callback(sched, [](ggml_tensor * t, bool ask, void * ud) -> bool {
+            auto & s = *(OpProf *) ud;
+            if (ask) return !(t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
+                              t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_NONE);
+            const auto now = clk::now();
+            std::string key = ggml_op_desc(t);
+            if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_GET_ROWS) && t->src[0]) {
+                std::string w = t->src[0]->name;
+                if (w.rfind("blk.", 0) == 0) { const size_t d = w.find('.', 4); if (d != std::string::npos) w = w.substr(d + 1); }
+                key += " " + (w.empty() ? std::string("(act)") : w) + " " + ggml_type_name(t->src[0]->type);
+            }
+            auto it = s.at.find(key);
+            if (it == s.at.end()) { s.at[key] = s.acc.size(); s.acc.push_back({ key, 0.0 }); it = s.at.find(key); }
+            s.acc[it->second].second += std::chrono::duration<double, std::milli>(now - s.last).count();
+            s.last = now;
+            return true;
+        }, &op);
+    }
     const auto t2 = clk::now();
     sp.last = t2;
+    op.last = t2;
     if (ggml_backend_sched_graph_compute(sched, g.gf) != GGML_STATUS_SUCCESS) {
         ggml_free(ctx);
         throw std::runtime_error("nemochonk: graph compute failed");
@@ -686,6 +779,15 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
                     nd->src[0] ? nd->src[0]->name : "-");
             ++shown;
         }
+    }
+    if (op_prof) {
+        ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
+        std::sort(op.acc.begin(), op.acc.end(), [](const auto & a, const auto & b) { return a.second > b.second; });
+        double tot = 0;
+        for (auto & e : op.acc) tot += e.second;
+        fprintf(stderr, "[nemo op profile T=%d: %.1f ms synchronized]\n", T, tot);
+        for (size_t i = 0; i < op.acc.size() && i < 24; ++i)
+            fprintf(stderr, "  %8.2f ms %5.1f%%  %s\n", op.acc[i].second, 100.0 * op.acc[i].second / tot, op.acc[i].first.c_str());
     }
     if (split_prof) {
         ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
@@ -710,7 +812,14 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
     if (fw_snap && T > 1) snap_T = T;
     n_past += T;
     kv_toks.insert(kv_toks.end(), toks, toks + T);
-    ggml_free(ctx);
+    if (reusable) {
+        kept.ctx = ctx; kept.gf = g.gf;
+        kept.inp_tok = inp_tok; kept.mask = g.mask; kept.kv_idx = g.kv_idx; kept.out = out;
+        kept.n_kv = g.n_kv; kept.idx_on = idx_on; kept.attn_mode = attn_mode;
+        kept.epoch = sched_epoch; kept.ok = true;
+    } else {
+        ggml_free(ctx);
+    }
 }
 
 // the cache rows a graph writes and its causal mask
@@ -783,6 +892,7 @@ void NemoEngine::Impl::mtp_forward(const int32_t * toks, const float * h, int T,
     }
 
     ggml_backend_sched_reset(sched);
+    ++sched_epoch;
     if (!ggml_backend_sched_alloc_graph(sched, g.gf)) {
         ggml_free(ctx);
         throw std::runtime_error("nemochonk: cannot allocate the MTP graph");
@@ -846,6 +956,7 @@ void NemoEngine::Impl::rollback(int keep) {
         ggml_build_forward_expand(gf, ggml_cpy(ctx, st, ggml_reshape_1d(ctx, ssm_l[il], (int64_t) gdp_d * gdp_d * gdp_h)));
     }
     ggml_backend_sched_reset(sched);
+    ++sched_epoch;
     const bool ok = ggml_backend_sched_alloc_graph(sched, gf) && ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
     ggml_free(ctx);
     if (!ok) throw std::runtime_error("nemochonk: rollback failed");
