@@ -151,7 +151,17 @@ static void add_llama_timings(nlohmann::json & t, int n_prompt, int n_cached, in
 // the returned string is what follows. No </think> -> everything is content.
 static std::string split_reasoning(const std::string & text, std::string & reasoning) {
     const size_t p = text.find("</think>");
-    if (p == std::string::npos) return text;
+    if (p == std::string::npos) {
+        // a reply that opened <think> itself (lfm2, Mistral) and was cut off
+        // inside it: all of it is reasoning
+        const size_t lead = text.find_first_not_of(" \n");
+        if (lead != std::string::npos && text.compare(lead, 7, "<think>") == 0) {
+            reasoning = text.substr(lead + 7);
+            while (!reasoning.empty() && reasoning.front() == '\n') reasoning.erase(0, 1);
+            return "";
+        }
+        return text;
+    }
     reasoning = text.substr(0, p);
     // lfm2 opens the block itself instead of the prompt pre-opening it
     const size_t lead = reasoning.find_first_not_of(" \n");
@@ -364,10 +374,104 @@ static std::string inkling_call_body(const std::string & name, const json & fn) 
     return s + "}}";
 }
 
+// ---- Mistral (tekken) tool calls: "[TOOL_CALLS]NAME[ARGS]{json}" per call ----
+// JSON as the Mistral template's tojson writes it: ", " and ": " separators,
+// keys in the given order, non-ASCII kept as is.
+static std::string mistral_json(const nlohmann::ordered_json & j) {
+    if (j.is_object()) {
+        std::string s = "{";
+        bool first = true;
+        for (auto it = j.begin(); it != j.end(); ++it) {
+            if (!first) s += ", ";
+            first = false;
+            s += nlohmann::ordered_json(it.key()).dump() + ": " + mistral_json(it.value());
+        }
+        return s + "}";
+    }
+    if (j.is_array()) {
+        std::string s = "[";
+        for (size_t i = 0; i < j.size(); ++i) s += (i ? ", " : "") + mistral_json(j[i]);
+        return s + "]";
+    }
+    return j.dump();
+}
+
+// The declaration the template renders: {"type": "function", "function":
+// {"name", "description", "parameters"}}, whatever else the client sent.
+// Takes the tool in the client's key order (the request's json type sorts).
+static std::string mistral_tool_spec(const nlohmann::ordered_json & o) {
+    using ojson = nlohmann::ordered_json;
+    const ojson & fn = o.contains("function") ? o["function"] : o;
+    if (!fn.is_object() || !fn.contains("name")) throw std::runtime_error("a tool needs function.name");
+    ojson spec;
+    spec["name"] = fn["name"];
+    spec["description"] = fn.contains("description") && fn["description"].is_string() ? fn["description"] : ojson("");
+    spec["parameters"]  = fn.contains("parameters") && fn["parameters"].is_object() ? fn["parameters"] : ojson::object();
+    ojson tool;
+    tool["type"] = "function";
+    tool["function"] = spec;
+    return mistral_json(tool);
+}
+
+// A past call's arguments as the template writes them: a string verbatim,
+// anything else through tojson.
+static std::string mistral_call_args(const json & fn) {
+    if (!fn.contains("arguments")) return "{}";
+    const auto & a = fn["arguments"];
+    if (a.is_string()) return a.get<std::string>();
+    return mistral_json(nlohmann::ordered_json::parse(a.dump()));
+}
+
+// Each call is NAME[ARGS]{...}; the arguments go back to the client as the
+// model wrote them (validated, not re-serialized), so a later request renders
+// them byte for byte. The older "[TOOL_CALLS][{"name":..,"arguments":{..}}]"
+// form is accepted too. Anything that does not parse is kept as content.
+static std::string parse_tool_calls_mistral(const std::string & text, std::vector<ParsedToolCall> & calls) {
+    static const std::string open = "[TOOL_CALLS]", args_tag = "[ARGS]";
+    size_t scan = 0;
+    const size_t think_end = text.rfind("</think>");
+    if (think_end != std::string::npos) scan = think_end + 8;
+    const size_t first = text.find(open, scan);
+    if (first == std::string::npos) return text;
+    std::string out = text.substr(0, first);
+    std::vector<ParsedToolCall> got;
+    bool ok = true;
+    for (size_t pos = first; ok && pos != std::string::npos; ) {
+        const size_t body = pos + open.size();
+        const size_t next = text.find(open, body);
+        std::string seg = text.substr(body, next == std::string::npos ? std::string::npos : next - body);
+        while (!seg.empty() && std::isspace((unsigned char) seg.back())) seg.pop_back();
+        pos = next;
+        const size_t a = seg.find(args_tag);
+        if (a != std::string::npos) {
+            std::string name = seg.substr(0, a), args = seg.substr(a + args_tag.size());
+            while (!name.empty() && std::isspace((unsigned char) name.back())) name.pop_back();
+            while (!name.empty() && std::isspace((unsigned char) name.front())) name.erase(0, 1);
+            const auto j = nlohmann::ordered_json::parse(args, nullptr, false);
+            if (name.empty() || j.is_discarded() || !j.is_object()) { ok = false; break; }
+            const size_t b = args.find_first_not_of(" \t\r\n");
+            got.push_back({ name, args.substr(b) });
+            continue;
+        }
+        const auto j = nlohmann::ordered_json::parse(seg, nullptr, false);   // older list form
+        if (j.is_discarded() || !j.is_array() || j.empty()) { ok = false; break; }
+        for (const auto & c : j) {
+            if (!c.is_object() || !c.contains("name") || !c["name"].is_string()) { ok = false; break; }
+            const auto ar = c.contains("arguments") ? c["arguments"] : nlohmann::ordered_json::object();
+            got.push_back({ c["name"].get<std::string>(), ar.is_string() ? ar.get<std::string>() : ar.dump() });
+        }
+    }
+    if (!ok) return text;
+    for (auto & c : got) calls.push_back(std::move(c));
+    while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) out.pop_back();
+    return out;
+}
+
 static std::string parse_tool_calls(const std::string & text, std::vector<ParsedToolCall> & calls,
                                     const std::map<std::string, int> * param_kind = nullptr,
-                                    bool lfm2 = false) {
+                                    bool lfm2 = false, bool mistral = false) {
     if (lfm2) return parse_tool_calls_lfm2(text, calls);
+    if (mistral) return parse_tool_calls_mistral(text, calls);
     size_t scan = 0;
     const size_t think_end = text.rfind("</think>");
     if (think_end != std::string::npos) scan = think_end + 8;
@@ -930,8 +1034,9 @@ int main(int argc, char ** argv) {
     TicketLock tlock;          // runtime is single-threaded + stateful (FIFO queue)
     uint64_t live_owner = 0;   // request id owning the live state (0 = none); guarded by tlock
     std::atomic<uint64_t> sid_gen{1};
-    if (cache_slots > 0 && model->hparams().arch == Arch::INKLING2) {
-        fprintf(stderr, "warning: --cache-slots is not supported on inkling2 (its state cannot be saved); ignored\n");
+    if (cache_slots > 0 && (model->hparams().arch == Arch::INKLING2 || model->hparams().arch == Arch::NEMOCHONK)) {
+        fprintf(stderr, "warning: --cache-slots is not supported on %s (its state cannot be saved); ignored\n",
+                arch_name(model->hparams().arch));
         cache_slots = 0;
         cache_slots_dir.clear();
     }
@@ -1372,6 +1477,7 @@ int main(int argc, char ** argv) {
                     const auto & fn = tc.contains("function") ? tc["function"] : tc;
                     ToolCall call;
                     call.name = fn.value("name", "");
+                    if (cfmt.mistral) call.json_body = mistral_call_args(fn);
                     if (cfmt.inkling) {
                         call.json_body = inkling_call_body(call.name, fn);
                         if (tc.contains("id") && tc["id"].is_string()) call_names[tc["id"].get<std::string>()] = call.name;
@@ -1519,8 +1625,14 @@ int main(int argc, char ** argv) {
             const bool tools_off = body.contains("tool_choice") && body["tool_choice"].is_string()
                 && body["tool_choice"].get<std::string>() == "none";
             if (!tools_off && body.contains("tools") && body["tools"].is_array()) {
+                // Mistral renders the schemas as sent: read them again in their own order
+                nlohmann::ordered_json otools;
+                if (cfmt.mistral) otools = nlohmann::ordered_json::parse(req.body)["tools"];
+                size_t ti = 0;
                 for (auto & t : body["tools"]) {
-                    copts.tools_json.push_back(cfmt.inkling ? inkling_tool_spec(t) : t.dump());
+                    copts.tools_json.push_back(cfmt.inkling ? inkling_tool_spec(t)
+                                             : cfmt.mistral ? mistral_tool_spec(otools[ti]) : t.dump());
+                    ++ti;
                     // record schema-declared string parameters for the output parser
                     if (!t.contains("function") || !t["function"].is_object()) continue;
                     const auto & fn = t["function"];
@@ -1666,13 +1778,13 @@ int main(int argc, char ** argv) {
                     {{"index", 0}, {"delta", json::object()}, {"finish_reason", nullptr}}})}}) + "\n\n";
             // the generation prompt pre-opens <think> when reasoning is on, so
             // the stream starts inside the reasoning block
-            st->phase = (reasoning && !cfmt.lfm2 && !cfmt.inkling && tok->token_to_id("<think>") >= 0)
+            st->phase = (reasoning && !cfmt.lfm2 && !cfmt.inkling && !cfmt.mistral && tok->token_to_id("<think>") >= 0)
                 ? State::Phase::Reason : State::Phase::Content;
             // lfm2 has no pre-opened block (and reasons whether asked to or
             // not): watch the start of the reply instead
             // inkling2 opens it with <|content_thinking|> (read as <think>), and
             // a reply without one starts with <|content_text|> (read as </think>)
-            st->await_think = cfmt.lfm2;
+            st->await_think = cfmt.lfm2 || cfmt.mistral;   // Mistral opens [THINK] itself too
             st->smp.prime(prompt);   // repetition-penalty window (prompt tail)
 
             res.set_chunked_content_provider("text/event-stream",
@@ -1710,7 +1822,7 @@ int main(int argc, char ** argv) {
                             st->hold = parse_tool_calls_inkling(st->dec.calls(), calls);
                             st->phase = State::Phase::Content;   // what did not parse is shown
                         } else {
-                            parse_tool_calls(st->text, calls, &st->pkind, cfmt.lfm2);
+                            parse_tool_calls(st->text, calls, &st->pkind, cfmt.lfm2, cfmt.mistral);
                         }
                         if (getenv("QWEN_LOG_RESPONSE")) {
                             fprintf(stderr, "=== raw response ===\n%s\n=== parsed %zu tool call(s) ===\n",
@@ -2269,7 +2381,7 @@ int main(int argc, char ** argv) {
             const std::string unparsed = parse_tool_calls_inkling(dec.calls(), calls);
             if (calls.empty()) content += unparsed;
         } else {
-            content = parse_tool_calls(split_reasoning(text, think), calls, &pkind, cfmt.lfm2);
+            content = parse_tool_calls(split_reasoning(text, think), calls, &pkind, cfmt.lfm2, cfmt.mistral);
         }
         if (getenv("QWEN_LOG_RESPONSE")) {
             fprintf(stderr, "=== raw response ===\n%s\n=== parsed %zu tool call(s) ===\n",

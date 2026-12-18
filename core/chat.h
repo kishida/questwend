@@ -39,7 +39,8 @@ struct ToolCall {
     // how lfm2 writes a call. Parallel to `arguments`; empty = not supplied.
     std::vector<std::string> arg_literals;
     // The whole call as compact JSON, {"name":...,"args":{...}}, which is how
-    // inkling2 writes one. Empty = not supplied.
+    // inkling2 writes one; for Mistral, the arguments JSON as the template
+    // writes it. Empty = not supplied.
     std::string json_body;
 };
 
