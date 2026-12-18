@@ -56,6 +56,7 @@ struct NemoEngine::Impl {
     std::vector<float>   logits;
     std::function<void(int, int)> progress_cb;
     std::vector<uint8_t> meta_buf;   // graph metadata, reused (see forward)
+    std::vector<Runtime::EmbdOverride> ovr;   // image embeddings for the next decode / prefill
 
     // shapes
     int n_embd = 0, n_stream = 0, n_head = 0, n_hd = 0;
@@ -93,7 +94,7 @@ struct NemoEngine::Impl {
     ggml_tensor * moe(Gr & g, int il, ggml_tensor * x, ggml_tensor * routed);
     ggml_tensor * dense(Gr & g, int il, ggml_tensor * x);
 
-    void forward(const int32_t * toks, int T, bool want_logits);
+    void forward(const int32_t * toks, int T, bool want_logits, int base = 0);
 };
 
 NemoEngine::Impl::~Impl() {
@@ -391,7 +392,8 @@ ggml_tensor * NemoEngine::Impl::moe(Gr & g, int il, ggml_tensor * x, ggml_tensor
 }
 
 // One forward over T tokens at n_past. Logits of the last token when asked.
-void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits) {
+// `base`: index of toks[0] in the decode() call, which the overrides count from.
+void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, int base) {
     if (n_past + T > n_ctx) throw std::runtime_error("nemochonk: context overflow");
     using clk = std::chrono::steady_clock;
     static const bool prof = getenv("NEMO_PROF") != nullptr;
@@ -419,6 +421,24 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits) {
     ggml_set_input(g.kv_idx); ggml_set_name(g.kv_idx, "inp_kv_idx");
 
     ggml_tensor * x = ggml_get_rows(ctx, model.tok_embd_rows(), inp_tok);   // [n_embd, T]
+    // image embeddings: x * keep + img, both host-filled (keep 0 where an image is)
+    std::vector<float> img_host, keep_host;
+    ggml_tensor * inp_img = nullptr, * inp_keep = nullptr;
+    for (const auto & o : ovr) {
+        const int a = std::max(o.first, base), b = std::min(o.first + o.count, base + T);
+        if (a >= b) continue;
+        if (img_host.empty()) { img_host.assign((size_t) n_embd * T, 0.0f); keep_host.assign((size_t) T, 1.0f); }
+        for (int i = a; i < b; ++i) {
+            std::copy_n(o.data + (size_t) (i - o.first) * n_embd, n_embd, &img_host[(size_t) (i - base) * n_embd]);
+            keep_host[(size_t) (i - base)] = 0.0f;
+        }
+    }
+    if (!img_host.empty()) {
+        inp_img  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T);
+        inp_keep = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T);
+        ggml_set_input(inp_img); ggml_set_input(inp_keep);
+        x = ggml_add(ctx, ggml_mul(ctx, x, inp_keep), inp_img);
+    }
     g.streams = ggml_repeat_4d(ctx, ggml_reshape_2d(ctx, x, 1, (int64_t) n_embd * T),
                                n_stream, (int64_t) n_embd * T, 1, 1);
 
@@ -462,6 +482,10 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits) {
     }
 
     ggml_backend_tensor_set(inp_tok, toks, 0, (size_t) T * sizeof(int32_t));
+    if (inp_img) {
+        ggml_backend_tensor_set(inp_img, img_host.data(), 0, img_host.size() * sizeof(float));
+        ggml_backend_tensor_set(inp_keep, keep_host.data(), 0, keep_host.size() * sizeof(float));
+    }
     {
         std::vector<int64_t> rows((size_t) T);
         for (int t = 0; t < T; ++t) rows[(size_t) t] = n_past + t;
@@ -554,9 +578,10 @@ const std::vector<float> & NemoEngine::decode(const std::vector<int32_t> & token
     const int n = (int) tokens.size();
     for (int i = 0; i < n; i += UBATCH) {
         const int t = std::min(UBATCH, n - i);
-        impl_->forward(tokens.data() + i, t, i + t >= n);
+        impl_->forward(tokens.data() + i, t, i + t >= n, i);
         if (impl_->progress_cb && n > 1) impl_->progress_cb(i + t, n);
     }
+    impl_->ovr.clear();
     return impl_->logits;
 }
 
@@ -564,9 +589,10 @@ void NemoEngine::prefill(const std::vector<int32_t> & tokens) {
     const int n = (int) tokens.size();
     for (int i = 0; i < n; i += UBATCH) {
         const int t = std::min(UBATCH, n - i);
-        impl_->forward(tokens.data() + i, t, false);
+        impl_->forward(tokens.data() + i, t, false, i);
         if (impl_->progress_cb) impl_->progress_cb(i + t, n);
     }
+    impl_->ovr.clear();
 }
 
 void NemoEngine::reset() {
@@ -576,7 +602,7 @@ void NemoEngine::reset() {
 }
 
 void NemoEngine::set_embd_overrides(std::vector<Runtime::EmbdOverride> ovr) {
-    if (!ovr.empty()) throw std::runtime_error("nemochonk: image input is not supported yet");
+    impl_->ovr = std::move(ovr);   // the data must stay valid until the next decode / prefill returns
 }
 
 // No prompt checkpoints yet: the recurrent state cannot be truncated, so a
