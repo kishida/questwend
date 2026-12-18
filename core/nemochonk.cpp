@@ -113,6 +113,11 @@ struct NemoEngine::Impl {
     ggml_tensor * relu2(Gr & g, ggml_tensor * x);
     ggml_tensor * mqa(Gr & g, int il, ggml_tensor * x);
     ggml_tensor * indexer_mask(Gr & g, int il, ggml_tensor * x);
+    // once the indexer narrows attention to its top-k cells (NEMO_ATTN_MODE):
+    // 0 the whole cache under a mask (as llama.cpp's NemoChonk graph does),
+    // 1 the same flash attention told the mask keeps at most k cells per row,
+    //   so the kernel compacts it and visits those only
+    int attn_mode = 1;
     ggml_tensor * gdp(Gr & g, int il, ggml_tensor * x);
     ggml_tensor * moe(Gr & g, int il, ggml_tensor * x, ggml_tensor * routed);
     ggml_tensor * dense(Gr & g, int il, ggml_tensor * x);
@@ -124,6 +129,7 @@ struct NemoEngine::Impl {
     void mtp_push(int pos, int32_t tok, const float * h_prev);
     void mtp_flush(bool want_logits);
     void rollback(int keep);
+    void ctx_bench(const char * spec);
     void generate_spec(const std::vector<int32_t> & prompt, int max_new, int n_draft,
                        const std::function<bool(int32_t)> & on_token, int32_t * out_pending,
                        bool ckpt_after_prefill);
@@ -256,6 +262,82 @@ void NemoEngine::Impl::init() {
     sched = ggml_backend_sched_new(bes.data(), nullptr, (int) bes.size(), GRAPH_NODES, false, true);
 
     if (mtp) fprintf(stderr, "nemochonk: MTP draft block %d (up to %d drafts per step)\n", mtp_il, MAX_DRAFT);
+    if (const char * e = getenv("NEMO_ATTN_MODE")) attn_mode = atoi(e);
+    if (const char * b = getenv("NEMO_CTX_BENCH")) ctx_bench(b);
+}
+
+// NEMO_CTX_BENCH=1024,8192,...: time a one-token decode and a 512-token
+// prefill chunk with the caches that deep. The cost of attention and the
+// indexer depends on the depth only, so the cache rows are left as they are.
+void NemoEngine::Impl::ctx_bench(const char * spec) {
+    using clk = std::chrono::steady_clock;
+    auto ms_since = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
+    std::vector<int32_t> toks(UBATCH, 1000);
+    {
+        // random cache rows, so the indexer picks scattered cells as on real text
+        uint32_t seed = 12345;
+        for (int il = 0; il < (int) hp.n_layer; ++il) {
+            for (ggml_tensor * t : { k_l[il], v_l[il], ik_l[il] }) {
+                if (!t) continue;
+                std::vector<ggml_fp16_t> v((size_t) ggml_nelements(t));
+                for (auto & e : v) { seed = seed * 1664525u + 1013904223u; e = ggml_fp32_to_fp16(((seed >> 9) / 8388608.0f - 0.5f) * 2.0f); }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+    for (const char * c = spec; *c; ) {
+        const int depth = atoi(c);
+        while (*c && *c != ',') ++c;
+        if (*c == ',') ++c;
+        if (depth < 0 || depth + UBATCH > n_ctx) { fprintf(stderr, "[ctx bench] %d: beyond --n-ctx\n", depth); continue; }
+        // the recurrent state, so both modes start a forward from the same one
+        std::vector<std::vector<uint8_t>> rs;
+        auto save = [&] {
+            rs.clear();
+            for (int il = 0; il < (int) hp.n_main(); ++il)
+                for (ggml_tensor * t : { conv_l[il], ssm_l[il] })
+                    if (t) { rs.emplace_back(ggml_nbytes(t)); ggml_backend_tensor_get(t, rs.back().data(), 0, ggml_nbytes(t)); }
+        };
+        auto load = [&] {
+            size_t i = 0;
+            for (int il = 0; il < (int) hp.n_main(); ++il)
+                for (ggml_tensor * t : { conv_l[il], ssm_l[il] })
+                    if (t) ggml_backend_tensor_set(t, rs[i++].data(), 0, ggml_nbytes(t));
+        };
+        save();
+        std::vector<float> ref;
+        static const char * names[] = { "mask", "nkvmax" };
+        for (int mode = 0; mode < 2; ++mode) {
+            attn_mode = mode;
+            load();
+            n_past = depth;
+            forward(toks.data(), 1, true);   // logits from the same state in both modes
+            if (mode == 0) ref = logits;
+            double diff = 0;
+            if (mode > 0) for (size_t i = 0; i < ref.size(); ++i) diff = std::max(diff, (double) fabsf(ref[i] - logits[i]));
+            const int am = (int) (std::max_element(logits.begin(), logits.end()) - logits.begin());
+            double best = 1e30;
+            for (int rep = 0; rep < 5; ++rep) {
+                n_past = depth;
+                const auto t0 = clk::now();
+                forward(toks.data(), 1, true);
+                best = std::min(best, ms_since(t0));
+            }
+            n_past = depth;
+            auto t0 = clk::now();
+            forward(toks.data(), UBATCH, false);
+            const double pf = ms_since(t0);
+            fprintf(stderr, "[ctx bench] %-6s depth %6d: decode %7.1f ms (%5.2f tok/s) | prefill %d tok %8.1f ms (%6.1f tok/s) | argmax %d",
+                    names[mode], depth, best, 1000.0 / best, UBATCH, pf, UBATCH * 1000.0 / pf, am);
+            if (mode > 0) fprintf(stderr, " max|dlogit| %.4f", diff);
+            fprintf(stderr, "\n");
+        }
+        attn_mode = 1;
+        if (const char * e = getenv("NEMO_ATTN_MODE")) attn_mode = atoi(e);
+    }
+    n_past = 0;
+    kv_toks.clear();
+    ggml_backend_buffer_clear(st_buf, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -336,6 +418,9 @@ ggml_tensor * NemoEngine::Impl::mqa(Gr & g, int il, ggml_tensor * x) {
     ggml_tensor * Vc = ggml_view_3d(ctx, v_l[il], n_hd, g.n_kv, 1, v_l[il]->nb[1], v_l[il]->nb[1] * (size_t) g.n_kv, 0);
     ggml_tensor * Qf = ggml_permute(ctx, q, 0, 2, 1, 3);                   // [n_hd, T, n_head]
     ggml_tensor * r  = ggml_flash_attn_ext(ctx, Qf, Kc, Vc, mask, 1.0f / sqrtf((float) n_hd), 0.0f, 0.0f);
+    ggml_prec_set_acc(r, GGML_PREC_F32);   // as llama.cpp's build_attn_mha
+    if (attn_mode == 1 && mask != g.mask)   // a top-k mask: let the kernel compute its live cells only
+        ggml_flash_attn_ext_set_n_kv_max(r, (int32_t) np.idx_top_k);
     r = ggml_reshape_2d(ctx, r, n_hd * n_head, T);                          // r: [n_hd, n_head, T]
     return ggml_mul_mat(ctx, W("blk.%d.attn_output.weight", il), r);
 }
@@ -897,13 +982,57 @@ NemoEngine::~NemoEngine() = default;
 const std::vector<float> & NemoEngine::decode(const std::vector<int32_t> & tokens) {
     if (tokens.empty()) throw std::runtime_error("decode: empty tokens");
     const int n = (int) tokens.size();
+    Impl & m = *impl_;
+    // NEMO_ATTN_CHECK=1: once the indexer is on, decode every token in both
+    // attention modes from the same state and print how far the logits differ
+    static const bool check = getenv("NEMO_ATTN_CHECK") != nullptr;
+    if (check && n == 1 && m.n_past + 1 > (int) m.np.idx_top_k) {
+        std::vector<std::vector<uint8_t>> rs;
+        for (int il = 0; il < (int) m.hp.n_main(); ++il)
+            for (ggml_tensor * t : { m.conv_l[il], m.ssm_l[il] })
+                if (t) { rs.emplace_back(ggml_nbytes(t)); ggml_backend_tensor_get(t, rs.back().data(), 0, ggml_nbytes(t)); }
+        const int mode = m.attn_mode;
+        m.attn_mode = 0;
+        m.forward(tokens.data(), 1, true);
+        const std::vector<float> ref = m.logits;
+        auto restore = [&] {
+            size_t j = 0;
+            for (int il = 0; il < (int) m.hp.n_main(); ++il)
+                for (ggml_tensor * t : { m.conv_l[il], m.ssm_l[il] })
+                    if (t) ggml_backend_tensor_set(t, rs[j++].data(), 0, ggml_nbytes(t));
+            m.n_past -= 1;
+            m.kv_toks.pop_back();
+        };
+        restore();
+        m.attn_mode = 1;
+        m.forward(tokens.data(), 1, true);
+        m.attn_mode = mode;
+        double diff = 0, scale = 0;
+        for (size_t k = 0; k < ref.size(); ++k) {
+            diff = std::max(diff, (double) fabsf(ref[k] - m.logits[k]));
+            scale = std::max(scale, (double) fabsf(ref[k]));
+        }
+        auto top2 = [](const std::vector<float> & l) {
+            int a = 0, b = 1;
+            if (l[1] > l[0]) std::swap(a, b);
+            for (int k = 2; k < (int) l.size(); ++k) {
+                if (l[k] > l[a]) { b = a; a = k; } else if (l[k] > l[b]) b = k;
+            }
+            return std::make_pair(a, l[a] - l[b]);
+        };
+        const auto r0 = top2(ref), r1 = top2(m.logits);
+        fprintf(stderr, "[attn check] pos %d: max|dlogit| %.4f (max|logit| %.1f) argmax %d/%d margin %.3f/%.3f%s\n",
+                m.n_past - 1, diff, scale, r0.first, r1.first, r0.second, r1.second, r0.first != r1.first ? "  <-- differs" : "");
+        if (m.attn_mode == 0) { m.logits = ref; }   // (the state is mode 1's either way)
+        return m.logits;
+    }
     for (int i = 0; i < n; i += UBATCH) {
         const int t = std::min(UBATCH, n - i);
-        impl_->forward(tokens.data() + i, t, i + t >= n, i);
-        if (impl_->progress_cb && n > 1) impl_->progress_cb(i + t, n);
+        m.forward(tokens.data() + i, t, i + t >= n, i);
+        if (m.progress_cb && n > 1) m.progress_cb(i + t, n);
     }
-    impl_->ovr.clear();
-    return impl_->logits;
+    m.ovr.clear();
+    return m.logits;
 }
 
 void NemoEngine::prefill(const std::vector<int32_t> & tokens) {
