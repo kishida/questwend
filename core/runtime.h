@@ -240,8 +240,9 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
-    // Inkling 2 runs on its own engine (core/inkling.cpp); impl_ is then null.
-    std::unique_ptr<class InklingEngine> ink_;
+    // Inkling 2 and NemoChonk run on engines of their own (core/inkling.cpp,
+    // core/nemochonk.cpp); impl_ is then null.
+    std::unique_ptr<class Engine> ink_;
 };
 
 } // namespace questwend

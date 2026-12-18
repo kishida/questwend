@@ -47,6 +47,7 @@ const char * arch_name(Arch a) {
         case Arch::LFM2:      return "lfm2";
         case Arch::LFM2MOE:   return "lfm2moe";
         case Arch::INKLING2:  return "inkling2";
+        case Arch::NEMOCHONK: return "nemochonk";
         default:              return "unknown";
     }
 }
@@ -61,6 +62,7 @@ static Arch arch_from_string(const std::string & s) {
     if (s == "lfm2")      return Arch::LFM2;
     if (s == "lfm2moe")   return Arch::LFM2MOE;
     if (s == "inkling2" || s == "inkling2_loop") return Arch::INKLING2;
+    if (s == "nemochonk") return Arch::NEMOCHONK;
     return Arch::UNKNOWN;
 }
 
@@ -815,6 +817,7 @@ void Model::load_hparams() {
 
     if (hp_.arch == Arch::QWEN4EXP) load_qwen4exp_hparams(arch);
     if (hp_.arch == Arch::INKLING2) load_inkling2_hparams(arch);
+    if (hp_.arch == Arch::NEMOCHONK) load_nemochonk_hparams(arch);
 
     // lfm2 / lfm2moe: a layer with no kv heads is a gated short convolution
     // (in_proj -> B*x -> causal depthwise conv over l_cache taps -> C*() ->
@@ -901,6 +904,54 @@ void Model::load_inkling2_hparams(const std::string & arch) {
 
     hp_.expert_gating_func  = 2;      // sigmoid + selection bias
     hp_.expert_weights_norm = true;
+}
+
+// NemoChonk: the shapes llama.cpp's llama_model_nemochonk accepts, and nothing
+// else -- the converter rejects any other update count or activation, so a file
+// that differs is not one this graph was checked against.
+void Model::load_nemochonk_hparams(const std::string & arch) {
+    auto k = [&](const char * suffix) { return arch + "." + suffix; };
+    NemoParams & np = hp_.nemo;
+    np.n_stream     = gguf_u32(gguf_, k("hyper_connection.count"), 0);
+    np.norm_eps     = gguf_f32(gguf_, k("attention.layer_norm_epsilon"), 1e-6f);
+    np.decay_min    = gguf_f32(gguf_, k("ssm.decay_min"), 0.0f);
+    np.moe_latent   = gguf_u32(gguf_, k("moe_latent_size"), 0);
+    np.idx_n_head   = gguf_u32(gguf_, k("attention.indexer.head_count"), 0);
+    np.idx_head_dim = gguf_u32(gguf_, k("attention.indexer.key_length"), 0);
+    np.idx_top_k    = gguf_u32(gguf_, k("attention.indexer.top_k"), 0);
+    const std::string bias = gguf_str(gguf_, k("router_bias_space"), "");
+    if (bias != "score" && bias != "logit")
+        throw std::runtime_error("nemochonk: unsupported router_bias_space '" + bias + "'");
+    np.bias_on_logits = bias == "logit";
+
+    // per-layer widths: arrays in the file, or one value for every layer
+    auto per_layer = [&](const char * key) {
+        std::vector<uint32_t> v = gguf_u32_array(gguf_, k(key));
+        if (v.empty()) v.assign(hp_.n_layer, gguf_u32(gguf_, k(key), 0));
+        if (v.size() != hp_.n_layer) throw std::runtime_error(std::string("nemochonk: ") + key + " does not match block_count");
+        return v;
+    };
+    np.n_ff     = per_layer("feed_forward_length");
+    np.n_ff_exp = per_layer("expert_feed_forward_length");
+    if (hp_.n_head_kv_l.size() != hp_.n_layer)
+        throw std::runtime_error("nemochonk: expected a per-layer head_count_kv");
+    hp_.n_ff     = *std::max_element(np.n_ff.begin(), np.n_ff.end());
+    hp_.n_ff_exp = *std::max_element(np.n_ff_exp.begin(), np.n_ff_exp.end());
+
+    if (hp_.ssm_d_state != 128 || hp_.ssm_dt_rank != hp_.ssm_n_group || hp_.ssm_n_group == 0 ||
+        hp_.ssm_d_inner != 64 * hp_.ssm_n_group || hp_.ssm_d_conv != 4 || np.n_stream != 3 ||
+        hp_.expert_gating_func != 2 || gguf_u32(gguf_, k("expert_shared_count"), 0) != 1 ||
+        np.idx_top_k == 0 || np.idx_head_dim == 0 || np.idx_n_head == 0 || np.moe_latent == 0 ||
+        hp_.nextn_predict_layers > 1)
+        throw std::runtime_error("nemochonk: unsupported configuration");
+    for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        const bool attn = hp_.n_head_kv_l[il] > 0;
+        if (attn && hp_.n_head_kv_l[il] != 1)
+            throw std::runtime_error("nemochonk: attention layers are expected to have one KV head");
+        if (il >= hp_.n_main() && (!attn || !np.n_ff_exp[il] || np.n_ff[il]))
+            throw std::runtime_error("nemochonk: expected an MTP attention + MoE layer");
+    }
+    hp_.expert_weights_norm = gguf_bool(gguf_, k("expert_weights_norm"), true);
 }
 
 // The core's weights are per physical layer and the loop's message controllers
@@ -1096,6 +1147,23 @@ std::string Model::summary() const {
         for (uint32_t il = 0; il < hp_.n_layer; ++il) n_conv += hp_.is_recurrent(il) ? 1 : 0;
         os << "shortconv     = " << n_conv << "/" << hp_.n_layer << " layers, l_cache "
            << hp_.shortconv_l_cache << "\n";
+    }
+    if (hp_.arch == Arch::NEMOCHONK) {
+        const NemoParams & np = hp_.nemo;
+        uint32_t n_attn = 0, n_moe = 0, n_dense = 0;
+        for (uint32_t il = 0; il < hp_.n_main(); ++il) {
+            n_attn  += hp_.n_head_kv_l[il] > 0;
+            n_moe   += np.n_ff_exp[il] > 0;
+            n_dense += np.n_ff[il] > 0;
+        }
+        os << "layers        = " << hp_.n_main() - n_attn << " GDP + " << n_attn << " MQA (NoPE, DSA top-"
+           << np.idx_top_k << ", indexer " << np.idx_n_head << "x" << np.idx_head_dim << "); "
+           << n_moe << " MoE, " << n_dense << " dense, " << hp_.n_main() - n_moe - n_dense << " without FFN\n"
+           << "GDP           = " << hp_.ssm_n_group << " heads, qk " << hp_.ssm_d_state << ", v "
+           << hp_.ssm_d_inner / hp_.ssm_n_group << ", " << np.n_householder << " updates per token\n"
+           << "latent MoE    = " << hp_.n_embd << " -> " << np.moe_latent << ", " << hp_.n_expert
+           << " experts (used " << hp_.n_expert_used << ") + 1 shared, relu^2\n"
+           << "hyper-conn    = " << np.n_stream << " static streams\n";
     }
     if (hp_.has_gdn) {
         os << "GDN: d_inner=" << hp_.ssm_d_inner << " n_group=" << hp_.ssm_n_group

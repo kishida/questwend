@@ -3,6 +3,7 @@
 #include "ngram_table.h"
 #include "expert_cache.h"
 #include "inkling.h"
+#include "nemochonk.h"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -6248,13 +6249,17 @@ Runtime::Runtime(Model & model, const RuntimeConfig & cfg) {
         ink_ = std::make_unique<InklingEngine>(model, cfg);
         return;
     }
+    if (model.hparams().arch == Arch::NEMOCHONK) {
+        ink_ = std::make_unique<NemoEngine>(model, cfg);
+        return;
+    }
     impl_ = std::make_unique<Impl>(model, cfg);
     impl_->init();
 }
 Runtime::~Runtime() = default;
 
-static void ink_unsupported(const char * what) {
-    throw std::runtime_error(std::string("inkling2: ") + what + " is not supported for this architecture");
+static void ink_unsupported(const Engine & e, const char * what) {
+    throw std::runtime_error(std::string(e.name()) + ": " + what + " is not supported for this architecture");
 }
 
 const std::vector<float> & Runtime::decode(const std::vector<int32_t> & tokens) {
@@ -6269,7 +6274,7 @@ void Runtime::set_embd_overrides(std::vector<EmbdOverride> ovr) {
     impl_->embd_ovr = std::move(ovr);
 }
 const std::vector<float> & Runtime::mtp_draft(int32_t token) {
-    if (ink_) ink_unsupported("MTP");
+    if (ink_) ink_unsupported(*ink_, "MTP");
     return impl_->mtp_draft(token);
 }
 bool Runtime::set_mtp_sampler(std::function<int32_t(const std::vector<float> &)> fn) {
@@ -6286,7 +6291,7 @@ void Runtime::generate_mtp(const std::vector<int32_t> & prompt, int max_new, int
                            const std::function<bool(int32_t)> & on_token,
                            int32_t * out_pending, bool ckpt_after_prefill) {
     if (ink_) {
-        if (!ink_->has_draft()) ink_unsupported("MTP without a DSpark draft");
+        if (!ink_->has_draft()) ink_unsupported(*ink_, "MTP without a draft");
         ink_->generate_spec(prompt, max_new, n_draft, on_token, out_pending, ckpt_after_prefill);
         return;
     }
@@ -6334,7 +6339,7 @@ constexpr uint32_t STATE_MAGIC = 0x33535351;   // "QSS3" little-endian
 }
 
 size_t Runtime::state_bytes() const {
-    if (ink_) ink_unsupported("saving state");
+    if (ink_) ink_unsupported(*ink_, "saving state");
     const auto & hp = impl_->model.hparams();
     size_t n = sizeof(StateHeader);
     n += impl_->kv_toks.size() * sizeof(int32_t);
@@ -6351,7 +6356,7 @@ size_t Runtime::state_bytes() const {
 }
 
 void Runtime::save_state(const std::function<void(const void *, size_t)> & sink) const {
-    if (ink_) ink_unsupported("saving state");
+    if (ink_) ink_unsupported(*ink_, "saving state");
     const auto & hp = impl_->model.hparams();
     StateHeader h{};
     h.magic      = STATE_MAGIC;
@@ -6387,7 +6392,7 @@ void Runtime::save_state(const std::function<void(const void *, size_t)> & sink)
 }
 
 void Runtime::load_state(const std::function<void(void *, size_t)> & src) {
-    if (ink_) ink_unsupported("loading state");
+    if (ink_) ink_unsupported(*ink_, "loading state");
     const auto & hp = impl_->model.hparams();
     StateHeader h{};
     src(&h, sizeof(h));
