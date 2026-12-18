@@ -48,6 +48,8 @@ public:
     Runtime::CacheStats cache_stats() const override { return {}; }
     void set_progress_cb(std::function<void(int, int)> cb) override;
 
+    bool has_draft() const override;
+    void set_sampler(std::function<int32_t(const std::vector<float> &)> fn) override;
     void generate_spec(const std::vector<int32_t> & prompt, int max_new, int n_draft,
                        const std::function<bool(int32_t)> & on_token, int32_t * out_pending,
                        bool ckpt_after_prefill) override;

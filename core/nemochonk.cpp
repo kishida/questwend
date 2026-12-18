@@ -27,6 +27,7 @@ namespace {
 constexpr int GRAPH_NODES = 32768;
 constexpr int UBATCH      = 512;   // prefill chunk
 constexpr int KV_PAD      = 256;   // attention reads the cache in multiples of this
+constexpr int MAX_DRAFT   = 3;     // MTP drafts per verify step
 
 int pad_to(int n, int m) { return (n + m - 1) / m * m; }
 
@@ -58,6 +59,28 @@ struct NemoEngine::Impl {
     std::vector<uint8_t> meta_buf;   // graph metadata, reused (see forward)
     std::vector<Runtime::EmbdOverride> ovr;   // image embeddings for the next decode / prefill
 
+    // ---- forward outputs beyond the last token's logits ----
+    bool fw_all_logits = false;   // logits of every token: logits = [n_vocab, T]
+    bool fw_hidden     = false;   // trunk output of every token into hid = [n_embd, T]
+    bool fw_snap       = false;   // keep per-token recurrent states for rollback()
+    std::vector<float> hid;
+
+    // ---- MTP: the nextn block blk.<n_main> drafts the token after next ----
+    // Its entry i pairs the trunk output h_i with the embedding of token i+1
+    // and predicts token i+2; entry i sits in its own KV cache at row i.
+    bool mtp = false;
+    int  mtp_il = 0;
+    std::vector<ggml_tensor *> conv_hist, ssm_hist;   // per GDP layer, written by fw_snap forwards
+    int  snap_T = 0;                                  // T of the forward they hold
+    std::vector<float>   mh;          // h at position mh_pos, for the next entry
+    int                  mh_pos = -1;
+    std::vector<int32_t> mq_tok;      // entries not yet written: rows mq_start.. of the MTP cache
+    std::vector<float>   mq_h;
+    int                  mq_start = 0;
+    std::vector<float>   mtp_logits, mtp_out;   // the last entry's logits and output (chained drafts)
+    std::vector<uint8_t> mtp_meta;
+    std::function<int32_t(const std::vector<float> &)> spec_pick;
+
     // shapes
     int n_embd = 0, n_stream = 0, n_head = 0, n_hd = 0;
     int gdp_h = 0, gdp_d = 0, gdp_v = 0, gdp_r = 0, gdp_ch = 0;
@@ -80,7 +103,7 @@ struct NemoEngine::Impl {
     struct Gr {
         ggml_context * ctx = nullptr;
         ggml_cgraph *  gf  = nullptr;
-        int T = 0, n_kv = 0;
+        int T = 0, n_kv = 0, pos0 = 0;   // pos0: cache row of the first token
         ggml_tensor * mask = nullptr;    // [n_kv, T] f16 causal
         ggml_tensor * kv_idx = nullptr;  // [T] i64: the cache rows this batch writes
         ggml_tensor * streams = nullptr; // [n_stream, n_embd * T]
@@ -95,6 +118,15 @@ struct NemoEngine::Impl {
     ggml_tensor * dense(Gr & g, int il, ggml_tensor * x);
 
     void forward(const int32_t * toks, int T, bool want_logits, int base = 0);
+    void set_graph_inputs(Gr & g);
+    void compute(Gr & g);
+    void mtp_forward(const int32_t * toks, const float * h, int T, int pos0, bool want_logits);
+    void mtp_push(int pos, int32_t tok, const float * h_prev);
+    void mtp_flush(bool want_logits);
+    void rollback(int keep);
+    void generate_spec(const std::vector<int32_t> & prompt, int max_new, int n_draft,
+                       const std::function<bool(int32_t)> & on_token, int32_t * out_pending,
+                       bool ckpt_after_prefill);
 };
 
 NemoEngine::Impl::~Impl() {
@@ -148,16 +180,27 @@ void NemoEngine::Impl::init() {
     // ---- state sizes ----
     n_ctx = pad_to(cfg.n_ctx > 0 ? cfg.n_ctx : 4096, KV_PAD);
     const int n_main = (int) hp.n_main();
+    mtp_il = n_main;
+    if (cfg.use_mtp) {
+        char nm[64]; snprintf(nm, sizeof(nm), "blk.%d.nextn.eh_proj.weight", mtp_il);
+        mtp = hp.has_mtp() && model.tensor(nm) != nullptr;
+        if (!mtp) fprintf(stderr, "nemochonk: --mtp: this model has no MTP block, decoding without it\n");
+    }
+    const size_t attn_bytes = (size_t) n_ctx * (2 * n_hd + np.idx_head_dim) * 2;
+    const size_t hist_bytes = (size_t) (hp.ssm_d_conv - 1 + MAX_DRAFT + 1) * gdp_ch * 4
+                            + (size_t) MAX_DRAFT * gdp_d * gdp_d * gdp_h * 4;
     size_t st_bytes = 0;
     int n_attn = 0;
     for (int il = 0; il < n_main; ++il) {
         if (is_attn(il)) {
             ++n_attn;
-            st_bytes += (size_t) n_ctx * (2 * n_hd + np.idx_head_dim) * 2;
+            st_bytes += attn_bytes;
         } else {
             st_bytes += (size_t) (hp.ssm_d_conv - 1) * gdp_ch * 4 + (size_t) gdp_d * gdp_d * gdp_h * 4;
+            if (mtp) st_bytes += hist_bytes;
         }
     }
+    if (mtp) st_bytes += attn_bytes;
 
     model.set_embd_q8(cfg.embd_q8);
     ggml_backend_t mb = main_backend();
@@ -183,18 +226,23 @@ void NemoEngine::Impl::init() {
 
     // ---- state buffers ----
     ggml_init_params p{};
-    p.mem_size = ggml_tensor_overhead() * (size_t) (hp.n_layer * 5 + 4);
+    p.mem_size = ggml_tensor_overhead() * (size_t) (hp.n_layer * 7 + 4);
     p.no_alloc = true;
     st_ctx = ggml_init(p);
     k_l.assign(hp.n_layer, nullptr); v_l = k_l; ik_l = k_l; conv_l = k_l; ssm_l = k_l;
-    for (int il = 0; il < n_main; ++il) {
-        if (is_attn(il)) {
+    conv_hist = k_l; ssm_hist = k_l;
+    for (int il = 0; il < n_main + (mtp ? 1 : 0); ++il) {
+        if (il == mtp_il || is_attn(il)) {
             k_l[il]  = ggml_new_tensor_2d(st_ctx, GGML_TYPE_F16, n_hd, n_ctx);
             v_l[il]  = ggml_new_tensor_2d(st_ctx, GGML_TYPE_F16, n_hd, n_ctx);
             ik_l[il] = ggml_new_tensor_2d(st_ctx, GGML_TYPE_F16, np.idx_head_dim, n_ctx);
         } else {
             conv_l[il] = ggml_new_tensor_2d(st_ctx, GGML_TYPE_F32, hp.ssm_d_conv - 1, gdp_ch);
             ssm_l[il]  = ggml_new_tensor_4d(st_ctx, GGML_TYPE_F32, gdp_d, gdp_d, gdp_h, 1);
+            if (mtp) {
+                conv_hist[il] = ggml_new_tensor_1d(st_ctx, GGML_TYPE_F32, (int64_t) (hp.ssm_d_conv - 1 + MAX_DRAFT + 1) * gdp_ch);
+                ssm_hist[il]  = ggml_new_tensor_2d(st_ctx, GGML_TYPE_F32, (int64_t) gdp_d * gdp_d * gdp_h, MAX_DRAFT);
+            }
         }
     }
     st_buf = ggml_backend_alloc_ctx_tensors(st_ctx, mb);
@@ -207,7 +255,7 @@ void NemoEngine::Impl::init() {
     bes.push_back(cpu);
     sched = ggml_backend_sched_new(bes.data(), nullptr, (int) bes.size(), GRAPH_NODES, false, true);
 
-    if (cfg.use_mtp) fprintf(stderr, "nemochonk: --mtp is not implemented yet, decoding without it\n");
+    if (mtp) fprintf(stderr, "nemochonk: MTP draft block %d (up to %d drafts per step)\n", mtp_il, MAX_DRAFT);
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +300,7 @@ ggml_tensor * NemoEngine::Impl::indexer_mask(Gr & g, int il, ggml_tensor * x) {
     k = ggml_add(ctx, ggml_mul(ctx, k, W("blk.%d.indexer.k_norm.weight", il)), W("blk.%d.indexer.k_norm.bias", il));
     ggml_build_forward_expand(g.gf, ggml_set_rows(ctx, ik_l[il], k, g.kv_idx));
 
-    if (n_past + T <= (int) np.idx_top_k) return g.mask;
+    if (g.pos0 + T <= (int) np.idx_top_k) return g.mask;
 
     ggml_tensor * keys = ggml_view_4d(ctx, ik_l[il], dim, 1, g.n_kv, 1,
             ik_l[il]->nb[1], ik_l[il]->nb[1], ik_l[il]->nb[1] * (size_t) g.n_kv, 0);
@@ -306,6 +354,10 @@ ggml_tensor * NemoEngine::Impl::gdp(Gr & g, int il, ggml_tensor * x) {
 
     // causal conv over the last kc-1 inputs kept in the state
     ggml_tensor * conv_in = ggml_concat(ctx, conv_l[il], ggml_transpose(ctx, qkv), 0);     // [kc-1+T, ch]
+    const bool snap = fw_snap && T > 1;
+    if (snap)   // every input window, for rollback()
+        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, conv_in,
+                ggml_view_2d(ctx, conv_hist[il], kc - 1 + T, ch, (size_t) (kc - 1 + T) * 4, 0)));
     ggml_build_forward_expand(g.gf, ggml_cpy(ctx,
             ggml_view_2d(ctx, conv_in, kc - 1, ch, conv_in->nb[1], (size_t) T * ggml_element_size(conv_in)),
             conv_l[il]));
@@ -340,11 +392,18 @@ ggml_tensor * NemoEngine::Impl::gdp(Gr & g, int il, ggml_tensor * x) {
             ggml_reshape_4d(ctx, ggml_cont(ctx, k), d, h, (int64_t) T * r, 1),
             ggml_reshape_4d(ctx, ggml_cont(ctx, value), d, h, (int64_t) T * r, 1),
             ggml_reshape_4d(ctx, ggml_cont(ctx, gate), 1, h, (int64_t) T * r, 1),
-            ggml_reshape_4d(ctx, beta, 1, h, (int64_t) T * r, 1), s_in, /*K=*/1);
+            ggml_reshape_4d(ctx, beta, 1, h, (int64_t) T * r, 1), s_in, /*K=*/snap ? (int64_t) T * r : 1);
     const size_t fs = ggml_element_size(res);
-    ggml_tensor * new_state = ggml_view_4d(ctx, res, d, d, h, 1, d * fs, (size_t) d * d * fs, (size_t) d * d * h * fs,
-                                           (size_t) d * h * T * r * fs);
+    const size_t scores = (size_t) d * h * T * r * fs, slot = (size_t) d * d * h * fs;
+    ggml_tensor * new_state = ggml_view_4d(ctx, res, d, d, h, 1, d * fs, (size_t) d * d * fs, slot, scores);
     ggml_build_forward_expand(g.gf, ggml_cpy(ctx, new_state, ssm_l[il]));
+    if (snap) {
+        // slot s is the state s kernel steps back, so the state after token j is
+        // slot (T-1-j)*r; ssm_hist row k holds the one after token T-2-k
+        ggml_tensor * prev = ggml_view_2d(ctx, res, (int64_t) d * d * h, T - 1, (size_t) r * slot, scores + (size_t) r * slot);
+        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, prev,
+                ggml_view_2d(ctx, ssm_hist[il], (int64_t) d * d * h, T - 1, ssm_hist[il]->nb[1], 0)));
+    }
 
     // the last update's output, first v of its d channels
     ggml_tensor * out = ggml_view_3d(ctx, res, v, h, T, d * fs, (size_t) r * d * h * fs, (size_t) (r - 1) * d * h * fs);
@@ -401,6 +460,7 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
     Gr g;
     g.T    = T;
     g.n_kv = std::min(pad_to(n_past + T, KV_PAD), n_ctx);
+    g.pos0 = n_past;
 
     ggml_init_params p{};
     // One buffer for every graph's metadata: a rebuilt graph then has its
@@ -457,8 +517,19 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
         }
     }
 
-    ggml_tensor * out = nullptr;
-    if (want_logits) {
+    ggml_tensor * out = nullptr, * h_out = nullptr;
+    if (fw_hidden || fw_all_logits) {
+        // every token's trunk output (MTP reads them; a verify needs every logit)
+        h_out = hc_read(g, W("hc_head_read.weight"), W("output_norm.weight"));   // [n_embd, T]
+        ggml_set_output(h_out);
+        ggml_build_forward_expand(g.gf, h_out);
+        if (fw_all_logits || want_logits) {
+            ggml_tensor * hl = fw_all_logits ? h_out : ggml_view_2d(ctx, h_out, n_embd, 1, h_out->nb[1], h_out->nb[1] * (size_t) (T - 1));
+            out = ggml_mul_mat(ctx, W("output.weight"), hl);
+            ggml_set_output(out);
+            ggml_build_forward_expand(g.gf, out);
+        }
+    } else if (want_logits) {
         // the last token's columns of the streams only
         Gr last = g;
         last.T = 1;
@@ -486,19 +557,7 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
         ggml_backend_tensor_set(inp_img, img_host.data(), 0, img_host.size() * sizeof(float));
         ggml_backend_tensor_set(inp_keep, keep_host.data(), 0, keep_host.size() * sizeof(float));
     }
-    {
-        std::vector<int64_t> rows((size_t) T);
-        for (int t = 0; t < T; ++t) rows[(size_t) t] = n_past + t;
-        ggml_backend_tensor_set(g.kv_idx, rows.data(), 0, rows.size() * sizeof(int64_t));
-    }
-    {
-        std::vector<ggml_fp16_t> m((size_t) g.n_kv * T);
-        const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
-        for (int t = 0; t < T; ++t)
-            for (int j = 0; j < g.n_kv; ++j)
-                m[(size_t) t * g.n_kv + j] = j <= n_past + t ? zero : ninf;
-        ggml_backend_tensor_set(g.mask, m.data(), 0, m.size() * sizeof(ggml_fp16_t));
-    }
+    set_graph_inputs(g);
 
     // NEMO_PROF=3: time per backend, synchronizing at every split boundary
     struct SplitProf {
@@ -556,12 +615,274 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
                 ms(t1 - t0), ms(t2 - t1), ms(t3 - t2));
     }
     if (out) {
-        logits.resize((size_t) hp.n_vocab);
+        logits.resize((size_t) hp.n_vocab * (fw_all_logits ? T : 1));
         ggml_backend_tensor_get(out, logits.data(), 0, logits.size() * sizeof(float));
     }
+    if (h_out) {
+        hid.resize((size_t) n_embd * T);
+        ggml_backend_tensor_get(h_out, hid.data(), 0, hid.size() * sizeof(float));
+    }
+    if (fw_snap && T > 1) snap_T = T;
     n_past += T;
     kv_toks.insert(kv_toks.end(), toks, toks + T);
     ggml_free(ctx);
+}
+
+// the cache rows a graph writes and its causal mask
+void NemoEngine::Impl::set_graph_inputs(Gr & g) {
+    const int T = g.T;
+    std::vector<int64_t> rows((size_t) T);
+    for (int t = 0; t < T; ++t) rows[(size_t) t] = g.pos0 + t;
+    ggml_backend_tensor_set(g.kv_idx, rows.data(), 0, rows.size() * sizeof(int64_t));
+    std::vector<ggml_fp16_t> m((size_t) g.n_kv * T);
+    const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
+    for (int t = 0; t < T; ++t)
+        for (int j = 0; j < g.n_kv; ++j)
+            m[(size_t) t * g.n_kv + j] = j <= g.pos0 + t ? zero : ninf;
+    ggml_backend_tensor_set(g.mask, m.data(), 0, m.size() * sizeof(ggml_fp16_t));
+}
+
+// ---------------------------------------------------------------------------
+// MTP
+// ---------------------------------------------------------------------------
+
+// The nextn block over T entries at cache rows pos0..: entry t pairs h[t] (a
+// trunk output, or the block's own output when drafts chain) with toks[t].
+// With want_logits, the last entry's logits and output go to mtp_logits / mtp_out.
+// Follows llama.cpp's build_mtp.
+void NemoEngine::Impl::mtp_forward(const int32_t * toks, const float * h, int T, int pos0, bool want_logits) {
+    if (pos0 + T > n_ctx) throw std::runtime_error("nemochonk: context overflow (MTP)");
+    const int il = mtp_il;
+    Gr g;
+    g.T = T;
+    g.pos0 = pos0;
+    g.n_kv = std::min(pad_to(pos0 + T, KV_PAD), n_ctx);
+    ggml_init_params p{};
+    p.mem_size = ggml_tensor_overhead() * GRAPH_NODES + ggml_graph_overhead_custom(GRAPH_NODES, false);
+    if (mtp_meta.size() < p.mem_size) mtp_meta.resize(p.mem_size);
+    p.mem_buffer = mtp_meta.data();
+    p.no_alloc = true;
+    g.ctx = ggml_init(p);
+    g.gf  = ggml_new_graph_custom(g.ctx, GRAPH_NODES, false);
+    ggml_context * ctx = g.ctx;
+
+    ggml_tensor * inp_tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+    ggml_set_input(inp_tok);
+    ggml_tensor * inp_h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T);
+    ggml_set_input(inp_h);
+    g.mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, g.n_kv, T);
+    ggml_set_input(g.mask);
+    g.kv_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, T);
+    ggml_set_input(g.kv_idx);
+
+    auto rms = [&](ggml_tensor * t, ggml_tensor * w) { return ggml_mul(ctx, ggml_rms_norm(ctx, t, hp.rms_eps), w); };
+    ggml_tensor * e  = rms(ggml_get_rows(ctx, model.tok_embd_rows(), inp_tok), W("blk.%d.nextn.enorm.weight", il));
+    ggml_tensor * hh = rms(inp_h, W("blk.%d.nextn.hnorm.weight", il));
+    ggml_tensor * x  = ggml_mul_mat(ctx, W("blk.%d.nextn.eh_proj.weight", il), ggml_concat(ctx, e, hh, 0));
+    ggml_tensor * cur = rms(x, W("blk.%d.attn_norm.weight", il));
+    ggml_tensor * residual = ggml_add(ctx, x, mqa(g, il, cur));
+    cur = rms(residual, W("blk.%d.ffn_norm.weight", il));
+    ggml_tensor * routed = rms(x, W("blk.%d.ffn_pre_exp_norm.weight", il));
+    cur = ggml_add(ctx, residual, moe(g, il, cur, routed));
+    ggml_tensor * out = nullptr, * lg = nullptr;
+    if (want_logits) {
+        cur = ggml_view_2d(ctx, cur, n_embd, 1, cur->nb[1], cur->nb[1] * (size_t) (T - 1));
+        out = rms(cur, W("blk.%d.nextn.shared_head_norm.weight", il));
+        lg  = ggml_mul_mat(ctx, W("output.weight"), out);
+        ggml_set_output(out);
+        ggml_set_output(lg);
+        ggml_build_forward_expand(g.gf, out);
+        ggml_build_forward_expand(g.gf, lg);
+    } else {
+        ggml_build_forward_expand(g.gf, cur);   // the cache writes are what counts
+    }
+
+    ggml_backend_sched_reset(sched);
+    if (!ggml_backend_sched_alloc_graph(sched, g.gf)) {
+        ggml_free(ctx);
+        throw std::runtime_error("nemochonk: cannot allocate the MTP graph");
+    }
+    ggml_backend_tensor_set(inp_tok, toks, 0, (size_t) T * sizeof(int32_t));
+    ggml_backend_tensor_set(inp_h, h, 0, (size_t) T * n_embd * sizeof(float));
+    set_graph_inputs(g);
+    if (ggml_backend_sched_graph_compute(sched, g.gf) != GGML_STATUS_SUCCESS) {
+        ggml_free(ctx);
+        throw std::runtime_error("nemochonk: MTP graph compute failed");
+    }
+    if (want_logits) {
+        mtp_logits.resize((size_t) hp.n_vocab);
+        ggml_backend_tensor_get(lg, mtp_logits.data(), 0, mtp_logits.size() * sizeof(float));
+        mtp_out.resize((size_t) n_embd);
+        ggml_backend_tensor_get(out, mtp_out.data(), 0, mtp_out.size() * sizeof(float));
+    }
+    ggml_free(ctx);
+}
+
+// Token `tok` landed at position pos with h_prev the trunk output at pos-1:
+// queue entry pos-1. A gap (h_prev of some other position) drops the queue.
+void NemoEngine::Impl::mtp_push(int pos, int32_t tok, const float * h_prev) {
+    if (!h_prev) { mq_tok.clear(); mq_h.clear(); return; }
+    if (mq_tok.empty()) mq_start = pos - 1;
+    if (mq_start + (int) mq_tok.size() != pos - 1) { mq_tok.clear(); mq_h.clear(); mq_start = pos - 1; }
+    mq_tok.push_back(tok);
+    mq_h.insert(mq_h.end(), h_prev, h_prev + n_embd);
+}
+
+void NemoEngine::Impl::mtp_flush(bool want_logits) {
+    const int n = (int) mq_tok.size();
+    for (int i = 0; i < n; i += UBATCH) {
+        const int t = std::min(UBATCH, n - i);
+        mtp_forward(mq_tok.data() + i, mq_h.data() + (size_t) i * n_embd, t, mq_start + i, want_logits && i + t >= n);
+    }
+    mq_start += n;
+    mq_tok.clear();
+    mq_h.clear();
+}
+
+// After a snapshotting forward of snap_T tokens, keep its first `keep`: the
+// recurrent state goes back to the one after token keep-1. Attention caches
+// need nothing (rows past n_past are masked and rewritten).
+void NemoEngine::Impl::rollback(int keep) {
+    const int T = snap_T;
+    if (keep >= T) return;
+    if (keep < 1 || T < 2) throw std::runtime_error("nemochonk: bad rollback");
+    const int kc = (int) hp.ssm_d_conv;
+    ggml_init_params p{};
+    p.mem_size = ggml_tensor_overhead() * 512 + ggml_graph_overhead_custom(512, false);
+    p.no_alloc = true;
+    ggml_context * ctx = ggml_init(p);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 512, false);
+    const size_t slot = ssm_hist.empty() ? 0 : (size_t) gdp_d * gdp_d * gdp_h * 4;
+    for (int il = 0; il < (int) hp.n_main(); ++il) {
+        if (!conv_hist[il]) continue;
+        ggml_tensor * cw = ggml_view_2d(ctx, conv_hist[il], kc - 1, gdp_ch, (size_t) (kc - 1 + T) * 4, (size_t) keep * 4);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, cw, conv_l[il]));
+        ggml_tensor * st = ggml_view_1d(ctx, ssm_hist[il], (int64_t) gdp_d * gdp_d * gdp_h, (size_t) (T - 1 - keep) * slot);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, st, ggml_reshape_1d(ctx, ssm_l[il], (int64_t) gdp_d * gdp_d * gdp_h)));
+    }
+    ggml_backend_sched_reset(sched);
+    const bool ok = ggml_backend_sched_alloc_graph(sched, gf) && ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
+    ggml_free(ctx);
+    if (!ok) throw std::runtime_error("nemochonk: rollback failed");
+    snap_T = 0;
+}
+
+void NemoEngine::Impl::generate_spec(const std::vector<int32_t> & prompt, int max_new, int n_draft,
+                                     const std::function<bool(int32_t)> & on_token, int32_t * out_pending,
+                                     bool /*ckpt_after_prefill: no checkpoints yet*/) {
+    if (out_pending) *out_pending = -1;
+    const int D = std::max(1, std::min(n_draft, MAX_DRAFT));
+    const int P = (int) prompt.size();
+    if (P == 0) throw std::runtime_error("nemochonk: speculative decode needs at least one new token");
+    static const bool stats = getenv("NEMO_SPEC_STATS") != nullptr;
+    // NEMO_MTP_NOACCEPT=1: reject every draft (each step rolls back to its first token)
+    static const bool no_accept = getenv("NEMO_MTP_NOACCEPT") != nullptr;
+    using clk = std::chrono::steady_clock;
+    auto ms_since = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
+    double ms_draft = 0, ms_verify = 0, ms_fix = 0;
+
+    // prompt: trunk forwards that keep every hidden, each chunk's MTP entries after it
+    fw_hidden = true;
+    for (int i = 0; i < P; i += UBATCH) {
+        const int t = std::min(UBATCH, P - i);
+        const int pos = n_past;
+        forward(prompt.data() + i, t, i + t >= P, i);
+        if (progress_cb && P > 1) progress_cb(i + t, P);
+        for (int j = 0; j < t; ++j) {
+            const float * hp_ = j > 0 ? hid.data() + (size_t) (j - 1) * n_embd
+                              : mh_pos == pos - 1 ? mh.data() : nullptr;
+            mtp_push(pos + j, prompt[(size_t) (i + j)], hp_);
+        }
+        mh.assign(hid.end() - n_embd, hid.end());
+        mh_pos = n_past - 1;
+        if (i + t < P) mtp_flush(false);
+    }
+    fw_hidden = false;
+    ovr.clear();
+
+    auto argmax = [](const float * l, size_t n) { return (int32_t) (std::max_element(l, l + n) - l); };
+    const size_t V = (size_t) hp.n_vocab;
+    auto pick = [&](const float * l) -> int32_t {
+        if (spec_pick) return spec_pick(std::vector<float>(l, l + V));
+        return argmax(l, V);
+    };
+    int32_t x = pick(logits.data());
+    uint64_t steps = 0, drafted = 0, accepted = 0;
+    int produced = 0;
+    std::vector<int32_t> toks((size_t) D + 1), drafts((size_t) D);
+    std::vector<float> vh;
+    while (produced < max_new) {
+        if (!on_token(x)) { if (out_pending) *out_pending = x; break; }
+        if (++produced >= max_new) break;
+        const int p = n_past;
+        if (p + D + 1 > n_ctx) break;
+
+        // ---- draft: entry p-1 = (h_{p-1}, x), then chain on the block's output ----
+        auto t0 = clk::now();
+        mtp_push(p, x, mh_pos == p - 1 ? mh.data() : nullptr);
+        mtp_flush(true);
+        drafts[0] = argmax(mtp_logits.data(), V);
+        for (int j = 1; j < D; ++j) {
+            const std::vector<float> hc = mtp_out;
+            mtp_forward(&drafts[(size_t) j - 1], hc.data(), 1, p + j - 1, true);
+            drafts[(size_t) j] = argmax(mtp_logits.data(), V);
+        }
+        ms_draft += ms_since(t0);
+
+        // ---- verify [x, drafts] in one trunk forward ----
+        t0 = clk::now();
+        toks[0] = x;
+        std::copy(drafts.begin(), drafts.end(), toks.begin() + 1);
+        fw_all_logits = fw_hidden = fw_snap = true;
+        forward(toks.data(), D + 1, true);
+        fw_all_logits = fw_hidden = fw_snap = false;
+        ms_verify += ms_since(t0);
+        int a = 0;
+        int32_t bonus = -1;
+        for (int i = 0; i <= D; ++i) {
+            const int32_t t = pick(logits.data() + (size_t) i * V);
+            if (i < D && t == drafts[(size_t) i] && !no_accept) { ++a; continue; }
+            bonus = t;
+            break;
+        }
+        ++steps; drafted += (uint64_t) D; accepted += (uint64_t) a;
+
+        // ---- keep [x, drafts 0..a-1] ----
+        t0 = clk::now();
+        const int keep = a + 1;
+        if (keep < D + 1) {
+            rollback(keep);
+            n_past = p + keep;
+            kv_toks.resize((size_t) n_past);
+        }
+        snap_T = 0;
+        // MTP entries p.. were drafted on chained outputs: queue them again on the trunk's
+        vh = hid;
+        mq_tok.clear(); mq_h.clear();
+        mq_start = p;
+        for (int j = 0; j < a; ++j) {
+            mq_tok.push_back(drafts[(size_t) j]);
+            mq_h.insert(mq_h.end(), vh.begin() + (size_t) j * n_embd, vh.begin() + (size_t) (j + 1) * n_embd);
+        }
+        mh.assign(vh.begin() + (size_t) a * n_embd, vh.begin() + (size_t) (a + 1) * n_embd);
+        mh_pos = p + a;
+        ms_fix += ms_since(t0);
+
+        bool stop = false;
+        for (int i = 0; i < a; ++i) {
+            // accepted drafts are in kv_tokens(); the bonus is the next undecoded one
+            if (!on_token(drafts[(size_t) i])) { if (out_pending) *out_pending = bonus; stop = true; break; }
+            if (++produced >= max_new) { stop = true; break; }
+        }
+        if (stop) break;
+        x = bonus;
+    }
+    if (stats && steps)
+        fprintf(stderr, "[nemo mtp] %llu steps, draft %d: accepted %llu of %llu (%.0f%%), %.2f tokens per step"
+                        " | per step: draft %.1f verify %.1f rollback %.1f ms\n",
+                (unsigned long long) steps, D, (unsigned long long) accepted, (unsigned long long) drafted,
+                100.0 * accepted / drafted, 1.0 + (double) accepted / steps,
+                ms_draft / steps, ms_verify / steps, ms_fix / steps);
 }
 
 // ---------------------------------------------------------------------------
@@ -598,6 +919,9 @@ void NemoEngine::prefill(const std::vector<int32_t> & tokens) {
 void NemoEngine::reset() {
     impl_->n_past = 0;
     impl_->kv_toks.clear();
+    impl_->mh_pos = -1;
+    impl_->mq_tok.clear(); impl_->mq_h.clear();
+    impl_->snap_T = 0;
     ggml_backend_buffer_clear(impl_->st_buf, 0);   // the recurrent state must start at zero
 }
 
@@ -614,9 +938,12 @@ int  NemoEngine::n_past() const { return impl_->n_past; }
 const std::vector<int32_t> & NemoEngine::kv_tokens() const { return impl_->kv_toks; }
 void NemoEngine::set_progress_cb(std::function<void(int, int)> cb) { impl_->progress_cb = std::move(cb); }
 
-void NemoEngine::generate_spec(const std::vector<int32_t> &, int, int, const std::function<bool(int32_t)> &,
-                               int32_t *, bool) {
-    throw std::runtime_error("nemochonk: MTP is not implemented yet");
+bool NemoEngine::has_draft() const { return impl_->mtp; }
+void NemoEngine::set_sampler(std::function<int32_t(const std::vector<float> &)> fn) { impl_->spec_pick = std::move(fn); }
+void NemoEngine::generate_spec(const std::vector<int32_t> & prompt, int max_new, int n_draft,
+                               const std::function<bool(int32_t)> & on_token, int32_t * out_pending,
+                               bool ckpt_after_prefill) {
+    impl_->generate_spec(prompt, max_new, n_draft, on_token, out_pending, ckpt_after_prefill);
 }
 
 } // namespace questwend
