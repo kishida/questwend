@@ -848,6 +848,23 @@ ggml_tensor * InklingEngine::Impl::situ(Gr & g, ggml_tensor * gate, ggml_tensor 
     return ggml_mul(ctx, act, up);
 }
 
+// mul_mat_id for expert weights with a per-expert scale. Since ggml #28898 an
+// NVFP4 (or F8) matmul takes its scale inside the op: folded in when `ids` index
+// the experts the scale vector is laid out by; otherwise a computed 1.0 goes in
+// and the caller multiplies the gathered scale as before. *folded says which.
+static ggml_tensor * mm_id_scaled(ggml_context * ctx, ggml_tensor * as, ggml_tensor * b, ggml_tensor * ids,
+                                  ggml_tensor * scale, bool ids_are_experts, bool * folded) {
+    *folded = false;
+    if (!ggml_needs_scale(as->type)) return ggml_mul_mat_id(ctx, as, b, ids);
+    if (scale && ids_are_experts && ggml_nelements(scale) == as->ne[2]) {
+        *folded = true;
+        return ggml_mul_mat_id_ext(ctx, as, b, ids, ggml_reshape_1d(ctx, scale, ggml_nelements(scale)), nullptr);
+    }
+    ggml_tensor * src = scale ? scale : b;
+    ggml_tensor * one = ggml_scale_bias(ctx, ggml_view_1d(ctx, src, 1, 0), 0.0f, 1.0f);
+    return ggml_mul_mat_id_ext(ctx, as, b, ids, one, nullptr);
+}
+
 // Routed experts over (tg, tu, td) indexed by `slots` (null: the model's own
 // tensors, indexed by `sel`). Scales are per logical expert, so they always
 // gather by `sel`. Returns the weighted sum [E, T].
@@ -860,30 +877,33 @@ ggml_tensor * InklingEngine::Impl::experts(Gr & g, int ip, ggml_tensor * x, ggml
     if (!ig) ig = sel;
     if (!iu) iu = sel;
     if (!id) id = sel;
-    ggml_tensor * x3 = ggml_reshape_3d(ctx, x, E, 1, T);
-    ggml_tensor * gate = ggml_mul_mat_id(ctx, tg, x3, ig);   // [ff, n_used, T]
-    ggml_tensor * up   = ggml_mul_mat_id(ctx, tu, x3, iu);
     static const bool no_scale = getenv("INK_NO_EXP_SCALE") != nullptr;
+    if (!sc_gu) sc_gu = Wopt("blk.%d.ffn_gate_up_exps.scale", ip);
+    if (!sc_dn) sc_dn = Wopt("blk.%d.ffn_down_exps.scale", ip);
+    ggml_tensor * x3 = ggml_reshape_3d(ctx, x, E, 1, T);
+    bool f_g, f_u, f_d;
+    ggml_tensor * gate = mm_id_scaled(ctx, tg, x3, ig, no_scale ? nullptr : sc_gu, ig == sel, &f_g);   // [ff, n_used, T]
+    ggml_tensor * up   = mm_id_scaled(ctx, tu, x3, iu, no_scale ? nullptr : sc_gu, iu == sel, &f_u);
     auto scale_of = [&](ggml_tensor * s) {
         ggml_tensor * r = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, s, 1, n_exp, 1), 1, n_exp, T, 1);
         return ggml_get_rows(ctx, r, sel);   // [1, n_used, T]
     };
-    if (!sc_gu) sc_gu = Wopt("blk.%d.ffn_gate_up_exps.scale", ip);
-    if (!sc_dn) sc_dn = Wopt("blk.%d.ffn_down_exps.scale", ip);
     if (!no_scale) {
         if (ggml_tensor * s = sc_gu) {
-            ggml_tensor * sr = scale_of(s);
-            gate = ggml_mul(ctx, gate, sr);
-            up   = ggml_mul(ctx, up,   sr);
+            if (!f_g || !f_u) {
+                ggml_tensor * sr = scale_of(s);
+                if (!f_g) gate = ggml_mul(ctx, gate, sr);
+                if (!f_u) up   = ggml_mul(ctx, up,   sr);
+            }
         }
     }
-    ggml_tensor * ex = ggml_mul_mat_id(ctx, td, situ(g, gate, up), id);    // [E, n_used, T]
+    ggml_tensor * ex = mm_id_scaled(ctx, td, situ(g, gate, up), id, no_scale ? nullptr : sc_dn, id == sel, &f_d);    // [E, n_used, T]
     // as llama.cpp does for NVFP4 weights (build_lora_mm_id): BF16 accumulation is allowed
     static const bool nvfp4_bf16 = getenv("INK_NVFP4_F32") == nullptr;
     if (nvfp4_bf16)
         for (ggml_tensor * t : { gate, up, ex })
             if (t->src[0]->type == GGML_TYPE_NVFP4) ggml_prec_set_acc(t, GGML_PREC_BF16);
-    if (!no_scale)
+    if (!no_scale && !f_d)
         if (ggml_tensor * s = sc_dn) ex = ggml_mul(ctx, ex, scale_of(s));
     ex = ggml_mul(ctx, ex, w);
     ex = ggml_cont(ctx, ggml_permute(ctx, ex, 1, 0, 2, 3));                 // [n_used, E, T]
@@ -1800,18 +1820,24 @@ void InklingEngine::Impl::forward_offload(const int32_t * toks, int T, bool want
                         ggml_tensor * x3 = ggml_reshape_3d(c, x, E, 1, T);
                         ggml_tensor * s2 = ggml_view_2d(c, p_sel, n_used, T, (size_t) n_used * 4, 0);
                         ggml_tensor * tmp = ggml_view_3d(c, p_tmp, ff, n_used, T, (size_t) ff * 4, (size_t) ff * n_used * 4, 0);
+                        // the scale vector of a stage: folded into an NVFP4 matmul, else multiplied after
+                        const bool no_sc = getenv("INK_NO_EXP_SCALE") != nullptr;
+                        auto mm = [&](ggml_tensor * as, ggml_tensor * b, const char * fmt) {
+                            bool folded;
+                            ggml_tensor * r = mm_id_scaled(c, as, b, s2, no_sc ? nullptr : Wopt(fmt, ip), true, &folded);
+                            if (!folded)
+                                if (ggml_tensor * sr = scale_rows(g, fmt, s2)) r = ggml_mul(c, r, sr);
+                            return r;
+                        };
                         if (stage == 0) {
-                            ggml_tensor * gt = ggml_mul_mat_id(c, scr[0][(size_t) ip], x3, s2);
-                            if (ggml_tensor * sr = scale_rows(g, "blk.%d.ffn_gate_up_exps.scale", s2)) gt = ggml_mul(c, gt, sr);
+                            ggml_tensor * gt = mm(scr[0][(size_t) ip], x3, "blk.%d.ffn_gate_up_exps.scale");
                             ggml_build_forward_expand(g.gf, ggml_cpy(c, gt, tmp));
                         } else if (stage == 1) {
-                            ggml_tensor * up = ggml_mul_mat_id(c, scr[1][(size_t) ip], x3, s2);
-                            if (ggml_tensor * sr = scale_rows(g, "blk.%d.ffn_gate_up_exps.scale", s2)) up = ggml_mul(c, up, sr);
+                            ggml_tensor * up = mm(scr[1][(size_t) ip], x3, "blk.%d.ffn_gate_up_exps.scale");
                             ggml_build_forward_expand(g.gf, ggml_cpy(c, situ(g, tmp, up), tmp));
                         } else {
-                            ggml_tensor * ex = ggml_mul_mat_id(c, scr[2][(size_t) ip], tmp, s2);   // [E, n_used, T]
+                            ggml_tensor * ex = mm(scr[2][(size_t) ip], tmp, "blk.%d.ffn_down_exps.scale");   // [E, n_used, T]
                             if (scr[2][(size_t) ip]->type == GGML_TYPE_NVFP4 && !getenv("INK_NVFP4_F32")) ggml_prec_set_acc(ex, GGML_PREC_BF16);
-                            if (ggml_tensor * sr = scale_rows(g, "blk.%d.ffn_down_exps.scale", s2)) ex = ggml_mul(c, ex, sr);
                             ex = ggml_mul(c, ex, ggml_view_3d(c, p_w, 1, n_used, T, 4, (size_t) n_used * 4, 0));
                             ex = ggml_cont(c, ggml_permute(c, ex, 1, 0, 2, 3));
                             ggml_tensor * r2 = ggml_reshape_2d(c, ggml_sum_rows(c, ex), E, T);
