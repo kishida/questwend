@@ -2,18 +2,18 @@
 
 *English | [日本語](README.ja.md)*
 
-A from-scratch inference engine for Qwen3 / Qwen3.5 / Qwen3.6 / Qwen4, built on vendored ggml.
+A from-scratch inference engine for Qwen3 / Qwen3.5 / Qwen3.6 / Qwen4 (plus LFM2 and Mistral NemoChonk), built on vendored ggml.
 
-- **Architectures**: `qwen3` (dense), `qwen3moe` (MoE), `qwen35` / `qwen35moe` (Gated DeltaNet hybrid), `qwen3next`, `qwen4exp` (Qwen4-35B-A3B and Qwen3.8-Flash-Next: hyper-connections + QSA + a PLE n-gram embedding; Qwen4's MTP block and `reasoning_effort` are supported), `lfm2` / `lfm2moe` (LiquidAI LFM2 / LFM2.5: short-convolution + GQA hybrid; the model always reasons, so `--reasoning off` has no effect on it)
+- **Architectures**: `qwen3` (dense), `qwen3moe` (MoE), `qwen35` / `qwen35moe` (Gated DeltaNet hybrid), `qwen3next`, `qwen4exp` (Qwen4-35B-A3B and Qwen3.8-Flash-Next: hyper-connections + QSA + a PLE n-gram embedding; Qwen4's MTP block and `reasoning_effort` are supported), `lfm2` / `lfm2moe` (LiquidAI LFM2 / LFM2.5: short-convolution + GQA hybrid; the model always reasons, so `--reasoning off` has no effect on it), `nemochonk` (Mistral NemoChonk / Mistral 5: hyper-connection streams, Gated DeltaProduct layers, multi-query attention narrowed by a lightning indexer, latent MoE; tool calls, image input and its MTP block are supported)
 - **Backends**: CUDA (Windows/Linux), Metal (macOS), HIP/ROCm (AMD, untested), CPU fallback
 - **Features**:
   - MoE expert offloading (**RAM tier** / **SSD tier**) with a dynamic VRAM expert cache
     → runs models like 35B-A3B MoE on a 16GB GPU
   - Persistent hot-expert residency profiles (`--cache-profile`) for fast warm starts
-  - CPU/GPU split decode on the RAM tier: experts missing from the VRAM cache are computed on the CPU instead of fetched over PCIe, tuned automatically on the first decode tokens per GPU/CPU/model and remembered (`QWEN_CPU_MISS=0/1` forces it, `QWEN_TUNE=redo` re-tunes)
+  - CPU/GPU split decode on the RAM tier (every engine, through one shared part): experts missing from the VRAM cache are computed on the CPU instead of fetched over PCIe, tuned automatically on the first decode tokens per GPU/CPU/model and remembered (`QWEN_CPU_MISS=0/1` forces it, `QWEN_TUNE=redo` re-tunes)
   - MTP (Multi-Token Prediction / nextn) self-speculative decoding (`--mtp`, `--draft N`)
-  - **Image input** (Qwen3-VL family + mmproj GGUF; the vision tower runs on ggml/GPU. CLI `--image`, server takes OpenAI-style `image_url`)
-  - **Tool calling** (OpenAI-compatible: `tools` / `tool_calls` / `role:"tool"`, with two-way conversion of Qwen3.6's `<function=...>` form)
+  - **Image input** (Qwen3-VL family and NemoChonk + mmproj GGUF; the vision tower runs on ggml/GPU. CLI `--image`, server takes OpenAI-style `image_url`)
+  - **Tool calling** (OpenAI-compatible: `tools` / `tool_calls` / `role:"tool"`, with two-way conversion of Qwen3.6's `<function=...>` form and Mistral's `[TOOL_CALLS]` form)
   - Sharded GGUF support (`-NNNNN-of-MMMMM.gguf`)
   - K-quant embeddings on large-vocab models are converted to F16 in VRAM only when the backend's `get_rows` does not support the type (CUDA only; Metal/CPU support them natively so no copy is made. `--embd-q8` gives Q8_0 instead)
   - OpenAI-compatible server (`qw-server`) with a browser chat UI
@@ -129,6 +129,7 @@ qw-cli -m model.gguf --info                  # print model info and exit
 |---|---|
 | `-m <path>` | model GGUF (for sharded models, pass the first shard) |
 | `-p <text>` | prompt |
+| `-f <file>` | prompt from a file (for long prompts) |
 | `-n <N>` | tokens to generate (default 128) |
 | `-i` | interactive chat |
 | `--chat` | wrap `-p` in ChatML |
@@ -221,6 +222,19 @@ knobs, all either lossy or behavior-changing (measurements in
 - `--ssd-direct`: bypass the OS page cache for SSD reads (Windows, unbuffered I/O). Use it to measure
   real performance when the model does not fit in RAM, or to avoid double caching.
 
+**NemoChonk** runs on its own engine but offloads through the same parts (the VRAM expert cache and
+the CPU/GPU split), on the RAM tier only:
+
+- Decode: the (token, expert) pairs whose expert is cached run on the GPU, the rest on the CPU at the
+  same time, and the experts the CPU was handed most often are pulled into VRAM after each token.
+- Prefill: layer-major over 4096-token chunks. Each layer's attention runs in 512-token sub-chunks,
+  then the experts the whole chunk picks are made resident and run on the GPU alone, so a layer's
+  experts cross PCIe once per chunk. Before the first decode token every layer gets back an even
+  share of the cache, filled with the experts the prompt used most (about 0.6 s).
+- RTX 4060 Ti 16 GB, NemoChonk-Nano-95B-A7B IQ2_M (about a third of the experts cached), a
+  conversation grown to 69k tokens: prefill 410 → 267 tok/s, decode about 15 tok/s. llama.cpp's best
+  fit (`--n-cpu-moe 28`) on the same file: prefill about 165, decode 12.6-13.7.
+
 ### Multiple GPUs
 
 Naming more than one device is what asks for more than one GPU — either with `--gpus`, or by
@@ -280,6 +294,11 @@ qw-cli -m model-MTP.gguf -p "..." -n 128 --mtp --draft 2  # look ahead 2 tokens 
   plain decoding: the batched verify differs numerically from single-token decode and flips
   near-tied tokens, so the two diverge after a while (both are fine; `QWEN_MTP_NOACCEPT=1` diverges
   at the same place).
+- NemoChonk: unsloth ships the nextn block as `mtp-<name>.gguf` next to the quant. `--mtp` looks for it
+  in the model's folder and its parent; `--mtp-model <gguf>` names it. With one draft per step the
+  output is identical to plain decoding. M3 Ultra, UD-Q4_K_XL, all in memory: 56 → 62.5 tok/s with
+  `--draft 1`. With the experts in RAM (4060 Ti) it is a loss: a 2-token verify brings in its own
+  experts.
 
 ---
 
@@ -440,6 +459,20 @@ Not normally needed — for profiling, A/B checks and troubleshooting.
 | `QWEN_GDN_TEST=1` | run the GDN multi-token / token-by-token equivalence check and exit |
 | `QWEN_MTP_TEST=1` | MTP draft acceptance-rate measurement mode (keeps nextn resident even without `--mtp`) |
 | `QWEN_MTP_NOACCEPT=1` | force-reject every MTP draft (output should then match plain; for lossless verification) |
+
+### NemoChonk
+
+| Variable | Effect |
+|---|---|
+| `NEMO_PROF=1` | per-forward time breakdown (segments / experts / CPU / GPU wait, pairs on each side, expert fetches, rewarm) |
+| `NEMO_PF_CHUNK=N` | offloaded prefill chunk length (default 4096, at least 512) |
+| `NEMO_PF_SPLIT=1` | run prompts through the decode-style GPU/CPU split instead of layer-major (comparison) |
+| `NEMO_NO_REWARM=1` | skip refilling every layer's share of the expert cache after a prompt |
+| `NEMO_ATTN_MODE=0` | dense attention under the indexer's top-k mask instead of computing the top-k cells only |
+| `NEMO_ATTN_CHECK=1` | decode every token in both attention modes from the same state and print the logit difference |
+| `NEMO_CTX_BENCH=d1,d2,...` | time a decode and a prefill chunk at those depths in both attention modes, then exit |
+| `NEMO_NO_REUSE=1` | rebuild the graph every forward (no graph reuse) |
+| `NEMO_MTP_NOACCEPT=1` | force-reject every MTP draft |
 
 ---
 

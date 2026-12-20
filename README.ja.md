@@ -2,18 +2,18 @@
 
 *[English](README.md) | 日本語*
 
-Qwen3 / Qwen3.5 / Qwen3.6 / Qwen4 をスクラッチ実装した推論エンジン（vendored ggml の上に構築）。
+Qwen3 / Qwen3.5 / Qwen3.6 / Qwen4（ほかに LFM2 と Mistral NemoChonk）をスクラッチ実装した推論エンジン（vendored ggml の上に構築）。
 
-- **対応アーキテクチャ**: `qwen3`（dense）, `qwen3moe`（MoE）, `qwen35` / `qwen35moe`（Gated DeltaNet ハイブリッド）, `qwen3next`, `qwen4exp`（Qwen4-35B-A3B と Qwen3.8-Flash-Next: hyper-connection + QSA + PLE n-gram 埋め込み。Qwen4 の MTP ブロックと `reasoning_effort` に対応）, `lfm2` / `lfm2moe`（LiquidAI LFM2 / LFM2.5: short convolution + GQA ハイブリッド。モデルが常に推論ブロックを出すため `--reasoning off` は効きません）
+- **対応アーキテクチャ**: `qwen3`（dense）, `qwen3moe`（MoE）, `qwen35` / `qwen35moe`（Gated DeltaNet ハイブリッド）, `qwen3next`, `qwen4exp`（Qwen4-35B-A3B と Qwen3.8-Flash-Next: hyper-connection + QSA + PLE n-gram 埋め込み。Qwen4 の MTP ブロックと `reasoning_effort` に対応）, `lfm2` / `lfm2moe`（LiquidAI LFM2 / LFM2.5: short convolution + GQA ハイブリッド。モデルが常に推論ブロックを出すため `--reasoning off` は効きません）, `nemochonk`（Mistral NemoChonk / Mistral 5: hyper-connection ストリーム、Gated DeltaProduct 層、lightning indexer で絞る multi-query attention、latent MoE。tool call・画像入力・MTP ブロックに対応）
 - **バックエンド**: CUDA（Windows/Linux）, Metal（macOS）, HIP/ROCm（AMD, 未検証）, CPU フォールバック
 - **主な機能**:
   - MoE エキスパートのオフロード（**RAM 階層** / **SSD 階層**）＋動的 VRAM エキスパートキャッシュ
     → 16GB GPU で 35B-A3B MoE などを実行可能
   - エキスパート常駐プロファイルの永続化（`--cache-profile`）でウォーム起動を高速化
-  - RAM 階層での CPU/GPU 分担 decode: VRAM キャッシュに無いエキスパートを PCIe で転送せず CPU で計算。GPU・CPU・モデルごとに最初の decode トークンで自動調整して記憶（`QWEN_CPU_MISS=0/1` で強制、`QWEN_TUNE=redo` で再調整）
+  - RAM 階層での CPU/GPU 分担 decode（全エンジン共通の部品）: VRAM キャッシュに無いエキスパートを PCIe で転送せず CPU で計算。GPU・CPU・モデルごとに最初の decode トークンで自動調整して記憶（`QWEN_CPU_MISS=0/1` で強制、`QWEN_TUNE=redo` で再調整）
   - MTP（Multi-Token Prediction / nextn）自己推測デコード（`--mtp`, `--draft N`）
-  - **画像入力**（Qwen3-VL 系 + mmproj GGUF; vision tower を ggml/GPU で実行。CLI `--image`、サーバーは OpenAI 形式の `image_url`）
-  - **tool calling**（OpenAI 互換: `tools` / `tool_calls` / `role:"tool"`、Qwen3.6 の `<function=...>` 形式を双方向変換）
+  - **画像入力**（Qwen3-VL 系と NemoChonk + mmproj GGUF; vision tower を ggml/GPU で実行。CLI `--image`、サーバーは OpenAI 形式の `image_url`）
+  - **tool calling**（OpenAI 互換: `tools` / `tool_calls` / `role:"tool"`、Qwen3.6 の `<function=...>` 形式と Mistral の `[TOOL_CALLS]` 形式を双方向変換）
   - 分割（sharded）GGUF 対応（`-NNNNN-of-MMMMM.gguf`）
   - 大語彙モデルの K-quant 埋め込みは、バックエンドの get_rows が非対応の場合のみ F16 変換版を VRAM に保持（CUDA のみ; Metal/CPU はネイティブ対応のためコピー不要。`--embd-q8` で Q8_0 化も可）
   - OpenAI 互換サーバー（`qw-server`）＋ブラウザ・チャット UI
@@ -126,6 +126,7 @@ qw-cli -m model.gguf --info                  # モデル情報を表示して終
 |---|---|
 | `-m <path>` | モデル GGUF（分割 GGUF は先頭シャードを指定） |
 | `-p <text>` | プロンプト |
+| `-f <file>` | プロンプトをファイルから読む（長いプロンプト用） |
 | `-n <N>` | 生成トークン数（既定 128） |
 | `-i` | 対話チャット |
 | `--chat` | `-p` を ChatML でラップ |
@@ -211,6 +212,19 @@ prefill は **layer-major 実行**（層ごとにエキスパートを一度だ�
 - `--ssd-direct`: SSD 読みで OS のページキャッシュをバイパス（Windows, unbuffered I/O）。
   モデルが RAM に収まらない場合の実性能を測るとき・二重キャッシュを避けたいときに。
 
+**NemoChonk** は専用エンジンで動くが、オフロードは同じ部品（VRAM エキスパートキャッシュと CPU/GPU 分担）を
+使う（RAM 階層のみ）:
+
+- decode: エキスパートがキャッシュにある (トークン, エキスパート) の組は GPU で、残りは CPU で同時に計算し、
+  CPU に回った回数の多いエキスパートをトークンごとに VRAM へ補充する。
+- prefill: 4096 トークンのチャンクで layer-major。各層の attention は 512 トークンずつ回し、その後チャンク
+  全体が選んだエキスパートを VRAM に載せて GPU だけで計算する（層のエキスパートが PCIe を渡るのはチャンクに
+  1回）。最初の decode トークンの前に、プロンプトでよく使われたエキスパートを各層に均等な取り分だけ
+  積み直す（約 0.6 秒）。
+- RTX 4060 Ti 16GB、NemoChonk-Nano-95B-A7B IQ2_M（エキスパートの約 3 分の 1 をキャッシュ）、会話を 69k
+  トークンまで伸ばしたとき: prefill 410 → 267 tok/s、decode 約 15 tok/s。同じファイルで llama.cpp の
+  最速設定（`--n-cpu-moe 28`）は prefill 約 165、decode 12.6〜13.7。
+
 ### 複数 GPU
 
 **デバイスを複数指定すること自体が「複数 GPU を使う」という指示**になる。`--gpus` で並べても、
@@ -268,6 +282,10 @@ qw-cli -m model-MTP.gguf -p "..." -n 128 --mtp --draft 2  # 2 トークン先読
   エキスパートを RAM に置く UD-Q4_K_XL では効果なし（23.9 vs 21.0）。Qwen4 では出力が通常デコードと
   ビット一致しない: バッチ verify と 1 トークンデコードの数値差で僅差のトークンが入れ替わり、
   途中から分かれる（どちらも正常な出力。`QWEN_MTP_NOACCEPT=1` でも同じ位置で分かれる）。
+- NemoChonk: unsloth は nextn ブロックを量子化ファイルの横の `mtp-<name>.gguf` として配布している。
+  `--mtp` はモデルのフォルダとその親から探し、`--mtp-model <gguf>` で指定もできる。1 ステップ 1 draft
+  なら出力は通常デコードと一致。M3 Ultra、UD-Q4_K_XL 全量メモリ上で `--draft 1` により 56 → 62.5 tok/s。
+  エキスパートを RAM に置く場合（4060 Ti）は不利（2 トークンの verify がそれぞれのエキスパートを呼ぶため）。
 
 ---
 
@@ -388,6 +406,20 @@ qw-cli -m Qwen3.5-122B-A10B-00001-of-00005.gguf -p "..." --vram-budget 40
 | `QWEN_GDN_TEST=1` | GDN の multi-token / token-by-token 等価性チェックを実行して終了 |
 | `QWEN_MTP_TEST=1` | MTP の draft 受理率計測モード（`--mtp` なしでも nextn を常駐させる） |
 | `QWEN_MTP_NOACCEPT=1` | MTP の draft 受理を強制無効化（= 出力は plain と一致するはず。ロスレス確認用） |
+
+### NemoChonk
+
+| 変数 | 効果 |
+|---|---|
+| `NEMO_PROF=1` | forward ごとの時間内訳（segments / experts / CPU / GPU 待ち、各側の組数、エキスパート転送数、積み直し）を表示 |
+| `NEMO_PF_CHUNK=N` | オフロード時の prefill チャンク長（既定 4096、最小 512） |
+| `NEMO_PF_SPLIT=1` | プロンプトも decode と同じ GPU/CPU 分担で流す（layer-major との比較用） |
+| `NEMO_NO_REWARM=1` | プロンプト後のエキスパートキャッシュの積み直しをしない |
+| `NEMO_ATTN_MODE=0` | indexer の top-k を、必要なセルだけ計算せずマスク付きの密な attention で計算する |
+| `NEMO_ATTN_CHECK=1` | 毎トークン、同じ状態から両方の attention で decode してロジット差を表示 |
+| `NEMO_CTX_BENCH=d1,d2,...` | 指定した深さで decode と prefill チャンクを両方の attention で計測して終了 |
+| `NEMO_NO_REUSE=1` | グラフを毎回作り直す（グラフ再利用なし） |
+| `NEMO_MTP_NOACCEPT=1` | MTP の draft 受理を強制無効化 |
 
 ---
 
