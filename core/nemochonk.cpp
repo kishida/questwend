@@ -2,6 +2,8 @@
 // named after their llama.cpp counterparts in src/models/nemochonk.cpp.
 
 #include "nemochonk.h"
+#include "expert_cache.h"
+#include "hybrid_experts.h"
 #include "model.h"
 
 #include "ggml.h"
@@ -17,6 +19,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -93,6 +96,53 @@ struct NemoEngine::Impl {
     ggml_backend_sched_t new_sched();
     std::vector<Runtime::EmbdOverride> ovr;   // image embeddings for the next decode / prefill
 
+    // ---- offload: the routed experts stay in RAM; a VRAM cache holds the
+    // ones in use and the CPU computes the rest (HybridExperts). The forward
+    // then runs layer by layer: a segment up to the router, the experts, and
+    // the routed sum's tail at the head of the next segment (the sum is
+    // normalised, so the CPU's share has to be in it first).
+    std::unique_ptr<ExpertCache>   ecache;
+    std::unique_ptr<HybridExperts> hx;
+    ggml_context *        hy_ctx = nullptr;
+    ggml_backend_buffer_t hy_buf = nullptr;
+    ggml_tensor * h_streams = nullptr;   // [n_stream, n_embd * UBATCH] the residual streams between segments
+    ggml_tensor * c_lat  = nullptr;      // [L, UBATCH] the experts' input (latent)
+    ggml_tensor * c_part = nullptr;      // [L, UBATCH] the GPU's share of the routed sum
+    ggml_tensor * c_corr = nullptr;      // [L, UBATCH] the CPU's share
+    ggml_tensor * c_sh   = nullptr;      // [n_embd, UBATCH] the shared expert's output
+    ggml_context * hv_ctx = nullptr;     // per-T views of c_lat / c_part (HybridExperts keys its graphs on them)
+    std::map<int, std::pair<ggml_tensor *, ggml_tensor *>> hv;
+    std::vector<uint8_t> seg_meta;
+    // a decode token's layer graphs, kept: built and allocated once (on the
+    // GPU directly), recomputed with new inputs (attention: per KV_PAD bucket)
+    struct SegKeep {
+        std::vector<uint8_t> meta;
+        ggml_context * ctx = nullptr;
+        ggml_cgraph *  gf  = nullptr;
+        ggml_gallocr_t ga  = nullptr;
+        ggml_tensor * mask = nullptr, * kv_idx = nullptr, * sel = nullptr, * wts = nullptr;
+        int n_kv = 0, attn_mode = -1;
+        bool idx_on = false, snap = false;
+    };
+    std::vector<SegKeep> seg_keep;   // [(T - 1) * n_main + il], T <= MAX_DRAFT + 1
+    void free_seg(SegKeep & k) {
+        if (k.ga)  ggml_gallocr_free(k.ga);
+        if (k.ctx) ggml_free(k.ctx);
+        k.ga = nullptr; k.ctx = nullptr; k.gf = nullptr;
+    }
+    // pinned host copies of what crosses per layer: queued copies, one wait
+    ggml_backend_buffer_t hpin_buf = nullptr;
+    int32_t * h_sel = nullptr;     // [n_used, pf_chunk]
+    float *   h_w = nullptr;       // [n_used, pf_chunk]
+    float *   h_lat = nullptr;     // [L, pf_chunk]
+    float *   h_corr = nullptr;    // [L, pf_chunk]
+    // tokens per forward in a prompt: with the experts offloaded, a layer's
+    // experts cross PCIe once per forward, so it is long (layer-major, the
+    // segments in UBATCH sub-chunks); UBATCH without offload
+    int pf_chunk = UBATCH;
+    void init_offload(size_t avail);
+    void forward_hybrid(const int32_t * toks, int T, bool want_logits, int base);
+
     // ---- forward outputs beyond the last token's logits ----
     bool fw_all_logits = false;   // logits of every token: logits = [n_vocab, T]
     bool fw_hidden     = false;   // trunk output of every token into hid = [n_embd, T]
@@ -143,7 +193,20 @@ struct NemoEngine::Impl {
     };
     ggml_tensor * hc_read(Gr & g, ggml_tensor * w, ggml_tensor * norm);
     void          hc_write(Gr & g, ggml_tensor * mix, ggml_tensor * w, ggml_tensor * update);
-    ggml_tensor * relu2(Gr & g, ggml_tensor * x);
+    ggml_tensor * relu2(Gr & g, ggml_tensor * x) { return relu2(g.ctx, x); }
+    ggml_tensor * relu2(ggml_context * ctx, ggml_tensor * x);
+    // the router: the experts picked per token, their weights, and the experts' latent input
+    struct Route { ggml_tensor * sel, * wts, * latent; };
+    Route route(Gr & g, int il, ggml_tensor * routed);
+    ggml_tensor * moe_tail(Gr & g, int il, ggml_tensor * sum, ggml_tensor * shared);
+    ggml_tensor * shared_expert(Gr & g, int il, ggml_tensor * x);
+    // token embeddings into streams; image rows from ovr ([base, base+T) of the decode call)
+    struct Embd { ggml_tensor * tok = nullptr, * img = nullptr, * keep = nullptr;
+                  std::vector<float> img_host, keep_host; };
+    ggml_tensor * embed(Gr & g, int base, Embd & e);
+    void set_embd_inputs(const int32_t * toks, int T, Embd & e);
+    // the outputs a forward makes (see fw_*), from the final streams
+    void head(Gr & g, bool want_logits, ggml_tensor *& out, ggml_tensor *& h_out);
     ggml_tensor * mqa(Gr & g, int il, ggml_tensor * x);
     ggml_tensor * indexer_mask(Gr & g, int il, ggml_tensor * x);
     // once the indexer narrows attention to its top-k cells (NEMO_ATTN_MODE):
@@ -169,6 +232,13 @@ struct NemoEngine::Impl {
 };
 
 NemoEngine::Impl::~Impl() {
+    hx.reset();       // its graphs and the cache's pools live on the backends freed below
+    for (auto & k : seg_keep) free_seg(k);
+    ecache.reset();
+    if (hv_ctx) ggml_free(hv_ctx);
+    if (hpin_buf) ggml_backend_buffer_free(hpin_buf);
+    if (hy_buf) ggml_backend_buffer_free(hy_buf);
+    if (hy_ctx) ggml_free(hy_ctx);
     if (kept.ctx) ggml_free(kept.ctx);
     for (auto & sl : mtp_slots) {
         if (sl.kept.ctx) ggml_free(sl.kept.ctx);
@@ -254,33 +324,11 @@ void NemoEngine::Impl::init() {
     offload = gpu && wbytes + st_bytes + reserve > budget;
     fprintf(stderr, "nemochonk: weights %zu MB, state %zu MB (%d attention layers x %d tokens)%s\n",
             wbytes >> 20, st_bytes >> 20, n_attn, n_ctx,
-            offload ? " -> routed experts that do not fit stay in RAM (run on the CPU)" : "");
+            offload ? " -> routed experts in RAM, the ones in use cached in VRAM" : "");
     const size_t base = wbytes - model.offloaded_expert_bytes() + st_bytes + reserve;
     if (offload && base > budget)
         throw std::runtime_error("nemochonk: even without the experts the weights and state need "
                                  + std::to_string(base >> 20) + " MB of VRAM; lower --n-ctx or run with --cpu");
-    if (offload) {
-        // the VRAM left over holds the experts of the last blocks whole (as
-        // llama.cpp's --n-cpu-moe); NEMO_GPU_EXP_LAYERS=<n> sets the count
-        int from = n_main;
-        size_t used = base;
-        const char * env = getenv("NEMO_GPU_EXP_LAYERS");
-        const int want = env ? atoi(env) : -1;
-        int n_moe_gpu = 0;
-        for (int il = n_main - 1; il >= 0; --il) {
-            const size_t eb = model.expert_bytes(il);
-            if (eb == 0) { if (n_moe_gpu < want || want < 0) from = il; continue; }
-            if (want >= 0 ? n_moe_gpu >= want : used + eb > budget) break;
-            used += eb;
-            from = il;
-            ++n_moe_gpu;
-        }
-        model.set_resident_experts_from(from);
-        int n_moe = 0;
-        for (int il = 0; il < n_main; ++il) n_moe += model.expert_bytes(il) > 0;
-        fprintf(stderr, "nemochonk: experts of %d of %d MoE layers in VRAM (%zu MB), the rest on the CPU\n",
-                n_moe_gpu, n_moe, (used - base) >> 20);
-    }
 
     if (offload) {
         ggml_backend_dev_t gdev = ggml_backend_get_device(gpu);
@@ -318,6 +366,7 @@ void NemoEngine::Impl::init() {
 
     // ---- scheduler: experts in host memory run on the CPU backend ----
     sched = new_sched();
+    if (offload) init_offload(budget - base);
 
     if (mtp) fprintf(stderr, "nemochonk: MTP draft block %d (up to %d drafts per step)\n", mtp_il, MAX_DRAFT);
     if (const char * e = getenv("NEMO_ATTN_MODE")) attn_mode = atoi(e);
@@ -418,10 +467,10 @@ void NemoEngine::Impl::hc_write(Gr & g, ggml_tensor * mix, ggml_tensor * w, ggml
 }
 
 // relu(c * tanh(x / c))^2
-ggml_tensor * NemoEngine::Impl::relu2(Gr & g, ggml_tensor * x) {
+ggml_tensor * NemoEngine::Impl::relu2(ggml_context * ctx, ggml_tensor * x) {
     const float c = np.relu_clamp;
-    if (c > 0) x = ggml_scale(g.ctx, ggml_tanh(g.ctx, ggml_scale(g.ctx, x, 1.0f / c)), c);
-    return ggml_sqr(g.ctx, ggml_relu(g.ctx, x));
+    if (c > 0) x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f / c)), c);
+    return ggml_sqr(ctx, ggml_relu(ctx, x));
 }
 
 ggml_tensor * NemoEngine::Impl::dense(Gr & g, int il, ggml_tensor * x) {
@@ -562,10 +611,9 @@ ggml_tensor * NemoEngine::Impl::gdp(Gr & g, int il, ggml_tensor * x) {
 
 // Latent MoE. The router and the latent projection read `routed` (the residual
 // before the mixer); the shared expert reads `x` (after it).
-ggml_tensor * NemoEngine::Impl::moe(Gr & g, int il, ggml_tensor * x, ggml_tensor * routed) {
+NemoEngine::Impl::Route NemoEngine::Impl::route(Gr & g, int il, ggml_tensor * routed) {
     ggml_context * ctx = g.ctx;
     const int T = g.T, n_exp = (int) hp.n_expert, n_used = (int) hp.n_expert_used;
-    const int L = (int) np.moe_latent;
 
     ggml_tensor * logits = ggml_mul_mat(ctx, W("blk.%d.ffn_gate_inp.weight", il), routed);   // [n_exp, T]
     ggml_tensor * latent = ggml_mul_mat(ctx, W("blk.%d.ffn_latent_down.weight", il), routed); // [L, T]
@@ -584,19 +632,34 @@ ggml_tensor * NemoEngine::Impl::moe(Gr & g, int il, ggml_tensor * x, ggml_tensor
         wts = ggml_scale(ctx, wts, hp.expert_weights_scale);
     // the router's nodes back to back in the graph, so Metal / CUDA fuse them into one kernel
     ggml_build_forward_expand(g.gf, wts);
+    return { sel, wts, latent };
+}
+
+ggml_tensor * NemoEngine::Impl::shared_expert(Gr & g, int il, ggml_tensor * x) {
+    return ggml_mul_mat(g.ctx, W("blk.%d.ffn_down_shexp.weight", il),
+                        relu2(g, ggml_mul_mat(g.ctx, W("blk.%d.ffn_up_shexp.weight", il), x)));
+}
+
+// the routed sum [L, T] (normalised here) back to n_embd, plus the shared expert
+ggml_tensor * NemoEngine::Impl::moe_tail(Gr & g, int il, ggml_tensor * sum, ggml_tensor * shared) {
+    sum = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, sum, hp.rms_eps), W("blk.%d.ffn_routed_norm.weight", il));
+    return ggml_add(g.ctx, shared, ggml_mul_mat(g.ctx, W("blk.%d.ffn_latent_up.weight", il), sum));
+}
+
+ggml_tensor * NemoEngine::Impl::moe(Gr & g, int il, ggml_tensor * x, ggml_tensor * routed) {
+    ggml_context * ctx = g.ctx;
+    const int T = g.T, n_used = (int) hp.n_expert_used;
+    const int L = (int) np.moe_latent;
+    const Route r = route(g, il, routed);
 
     ggml_tensor * up = ggml_mul_mat_id(ctx, W("blk.%d.ffn_up_exps.weight", il),
-                                       ggml_reshape_3d(ctx, latent, L, 1, T), sel);             // [F, n_used, T]
-    ggml_tensor * dn = ggml_mul_mat_id(ctx, W("blk.%d.ffn_down_exps.weight", il), relu2(g, up), sel);   // [L, n_used, T]
-    dn = ggml_mul(ctx, dn, wts);
+                                       ggml_reshape_3d(ctx, r.latent, L, 1, T), r.sel);          // [F, n_used, T]
+    ggml_tensor * dn = ggml_mul_mat_id(ctx, W("blk.%d.ffn_down_exps.weight", il), relu2(g, up), r.sel);   // [L, n_used, T]
+    dn = ggml_mul(ctx, dn, r.wts);
     ggml_tensor * sum = ggml_view_2d(ctx, dn, L, T, dn->nb[2], 0);
     for (int i = 1; i < n_used; ++i)
         sum = ggml_add(ctx, sum, ggml_view_2d(ctx, dn, L, T, dn->nb[2], (size_t) i * dn->nb[1]));
-    sum = ggml_mul(ctx, ggml_rms_norm(ctx, sum, hp.rms_eps), W("blk.%d.ffn_routed_norm.weight", il));
-
-    ggml_tensor * shared = ggml_mul_mat(ctx, W("blk.%d.ffn_down_shexp.weight", il),
-                                        relu2(g, ggml_mul_mat(ctx, W("blk.%d.ffn_up_shexp.weight", il), x)));
-    return ggml_add(ctx, shared, ggml_mul_mat(ctx, W("blk.%d.ffn_latent_up.weight", il), sum));
+    return moe_tail(g, il, sum, shared_expert(g, il, x));
 }
 
 ggml_backend_sched_t NemoEngine::Impl::new_sched() {
@@ -606,10 +669,79 @@ ggml_backend_sched_t NemoEngine::Impl::new_sched() {
     return ggml_backend_sched_new(bes.data(), nullptr, (int) bes.size(), GRAPH_NODES, false, true);
 }
 
+// token embeddings, repeated into every stream; image rows replace theirs
+ggml_tensor * NemoEngine::Impl::embed(Gr & g, int base, Embd & e) {
+    ggml_context * ctx = g.ctx;
+    const int T = g.T;
+    e.tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+    ggml_set_input(e.tok); ggml_set_name(e.tok, "inp_tokens");
+    ggml_tensor * x = ggml_get_rows(ctx, model.tok_embd_rows(), e.tok);   // [n_embd, T]
+    // image embeddings: x * keep + img, both host-filled (keep 0 where an image is)
+    for (const auto & o : ovr) {
+        const int a = std::max(o.first, base), b = std::min(o.first + o.count, base + T);
+        if (a >= b) continue;
+        if (e.img_host.empty()) { e.img_host.assign((size_t) n_embd * T, 0.0f); e.keep_host.assign((size_t) T, 1.0f); }
+        for (int i = a; i < b; ++i) {
+            std::copy_n(o.data + (size_t) (i - o.first) * n_embd, n_embd, &e.img_host[(size_t) (i - base) * n_embd]);
+            e.keep_host[(size_t) (i - base)] = 0.0f;
+        }
+    }
+    if (!e.img_host.empty()) {
+        e.img  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T);
+        e.keep = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T);
+        ggml_set_input(e.img); ggml_set_input(e.keep);
+        x = ggml_add(ctx, ggml_mul(ctx, x, e.keep), e.img);
+    }
+    return ggml_repeat_4d(ctx, ggml_reshape_2d(ctx, x, 1, (int64_t) n_embd * T),
+                          n_stream, (int64_t) n_embd * T, 1, 1);
+}
+
+void NemoEngine::Impl::set_embd_inputs(const int32_t * toks, int T, Embd & e) {
+    ggml_backend_tensor_set(e.tok, toks, 0, (size_t) T * sizeof(int32_t));
+    if (e.img) {
+        ggml_backend_tensor_set(e.img,  e.img_host.data(),  0, e.img_host.size() * sizeof(float));
+        ggml_backend_tensor_set(e.keep, e.keep_host.data(), 0, e.keep_host.size() * sizeof(float));
+    }
+}
+
+// the forward's outputs from the final streams: every token's trunk output
+// and logits (MTP, verify), or the last token's logits
+void NemoEngine::Impl::head(Gr & g, bool want_logits, ggml_tensor *& out, ggml_tensor *& h_out) {
+    const int T = g.T;
+    out = h_out = nullptr;
+    if (fw_hidden || fw_all_logits) {
+        // every token's trunk output (MTP reads them; a verify needs every logit)
+        h_out = hc_read(g, W("hc_head_read.weight"), W("output_norm.weight"));   // [n_embd, T]
+        ggml_set_output(h_out);
+        ggml_build_forward_expand(g.gf, h_out);
+        if (fw_all_logits || want_logits) {
+            ggml_tensor * hl = fw_all_logits ? h_out : ggml_view_2d(g.ctx, h_out, n_embd, 1, h_out->nb[1], h_out->nb[1] * (size_t) (T - 1));
+            out = ggml_mul_mat(g.ctx, W("output.weight"), hl);
+            ggml_set_output(out);
+            ggml_build_forward_expand(g.gf, out);
+        }
+    } else if (want_logits) {
+        // the last token's columns of the streams only
+        Gr last = g;
+        last.T = 1;
+        last.streams = ggml_cont(g.ctx, ggml_view_2d(g.ctx, g.streams, n_stream, n_embd, g.streams->nb[1],
+                                                   (size_t) n_embd * (T - 1) * g.streams->nb[1]));
+        ggml_tensor * h = hc_read(last, W("hc_head_read.weight"), W("output_norm.weight"));
+        out = ggml_mul_mat(g.ctx, W("output.weight"), h);
+        ggml_set_name(out, "logits");
+        ggml_set_output(out);
+        ggml_build_forward_expand(g.gf, out);
+    } else {
+        // keep the last layer's writes in the graph
+        ggml_build_forward_expand(g.gf, g.streams);
+    }
+}
+
 // One forward over T tokens at n_past. Logits of the last token when asked.
 // `base`: index of toks[0] in the decode() call, which the overrides count from.
 void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, int base) {
     if (n_past + T > n_ctx) throw std::runtime_error("nemochonk: context overflow");
+    if (hx) { forward_hybrid(toks, T, want_logits, base); return; }
     using clk = std::chrono::steady_clock;
     static const bool prof = getenv("NEMO_PROF") != nullptr;
     static const bool no_reuse = getenv("NEMO_NO_REUSE") != nullptr;
@@ -674,34 +806,14 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
     g.gf  = ggml_new_graph_custom(g.ctx, GRAPH_NODES, false);
     ggml_context * ctx = g.ctx;
 
-    ggml_tensor * inp_tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
-    ggml_set_input(inp_tok); ggml_set_name(inp_tok, "inp_tokens");
     g.mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, g.n_kv, T);
     ggml_set_input(g.mask); ggml_set_name(g.mask, "inp_mask");
     g.kv_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, T);
     ggml_set_input(g.kv_idx); ggml_set_name(g.kv_idx, "inp_kv_idx");
 
-    ggml_tensor * x = ggml_get_rows(ctx, model.tok_embd_rows(), inp_tok);   // [n_embd, T]
-    // image embeddings: x * keep + img, both host-filled (keep 0 where an image is)
-    std::vector<float> img_host, keep_host;
-    ggml_tensor * inp_img = nullptr, * inp_keep = nullptr;
-    for (const auto & o : ovr) {
-        const int a = std::max(o.first, base), b = std::min(o.first + o.count, base + T);
-        if (a >= b) continue;
-        if (img_host.empty()) { img_host.assign((size_t) n_embd * T, 0.0f); keep_host.assign((size_t) T, 1.0f); }
-        for (int i = a; i < b; ++i) {
-            std::copy_n(o.data + (size_t) (i - o.first) * n_embd, n_embd, &img_host[(size_t) (i - base) * n_embd]);
-            keep_host[(size_t) (i - base)] = 0.0f;
-        }
-    }
-    if (!img_host.empty()) {
-        inp_img  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T);
-        inp_keep = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T);
-        ggml_set_input(inp_img); ggml_set_input(inp_keep);
-        x = ggml_add(ctx, ggml_mul(ctx, x, inp_keep), inp_img);
-    }
-    g.streams = ggml_repeat_4d(ctx, ggml_reshape_2d(ctx, x, 1, (int64_t) n_embd * T),
-                               n_stream, (int64_t) n_embd * T, 1, 1);
+    Embd emb;
+    g.streams = embed(g, base, emb);
+    ggml_tensor * inp_tok = emb.tok;
 
     for (int il = 0; il < (int) hp.n_main(); ++il) {
         const bool has_moe = np.n_ff_exp[(size_t) il] > 0;
@@ -719,32 +831,7 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
     }
 
     ggml_tensor * out = nullptr, * h_out = nullptr;
-    if (fw_hidden || fw_all_logits) {
-        // every token's trunk output (MTP reads them; a verify needs every logit)
-        h_out = hc_read(g, W("hc_head_read.weight"), W("output_norm.weight"));   // [n_embd, T]
-        ggml_set_output(h_out);
-        ggml_build_forward_expand(g.gf, h_out);
-        if (fw_all_logits || want_logits) {
-            ggml_tensor * hl = fw_all_logits ? h_out : ggml_view_2d(ctx, h_out, n_embd, 1, h_out->nb[1], h_out->nb[1] * (size_t) (T - 1));
-            out = ggml_mul_mat(ctx, W("output.weight"), hl);
-            ggml_set_output(out);
-            ggml_build_forward_expand(g.gf, out);
-        }
-    } else if (want_logits) {
-        // the last token's columns of the streams only
-        Gr last = g;
-        last.T = 1;
-        last.streams = ggml_cont(ctx, ggml_view_2d(ctx, g.streams, n_stream, n_embd, g.streams->nb[1],
-                                                   (size_t) n_embd * (T - 1) * g.streams->nb[1]));
-        ggml_tensor * h = hc_read(last, W("hc_head_read.weight"), W("output_norm.weight"));
-        out = ggml_mul_mat(ctx, W("output.weight"), h);
-        ggml_set_name(out, "logits");
-        ggml_set_output(out);
-        ggml_build_forward_expand(g.gf, out);
-    } else {
-        // keep the last layer's writes in the graph
-        ggml_build_forward_expand(g.gf, g.streams);
-    }
+    head(g, want_logits, out, h_out);
 
     if (prof && getenv("NEMO_PROF")[0] == '5' && T == 1) {
         // NEMO_PROF=5: how many nodes of each op a one-token graph has
@@ -764,11 +851,7 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
         throw std::runtime_error("nemochonk: cannot allocate the compute graph");
     }
 
-    ggml_backend_tensor_set(inp_tok, toks, 0, (size_t) T * sizeof(int32_t));
-    if (inp_img) {
-        ggml_backend_tensor_set(inp_img, img_host.data(), 0, img_host.size() * sizeof(float));
-        ggml_backend_tensor_set(inp_keep, keep_host.data(), 0, keep_host.size() * sizeof(float));
-    }
+    set_embd_inputs(toks, T, emb);
     set_graph_inputs(g);
 
     // NEMO_PROF=3: time per backend, synchronizing at every split boundary
@@ -871,6 +954,338 @@ void NemoEngine::Impl::forward(const int32_t * toks, int T, bool want_logits, in
         kept.epoch = sched_epoch; kept.ok = true;
     } else {
         ggml_free(ctx);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// offload: routed experts in RAM, cached in VRAM, misses on the CPU
+// ---------------------------------------------------------------------------
+
+void NemoEngine::Impl::init_offload(size_t avail) {
+    const int L = (int) np.moe_latent, n_main = (int) hp.n_main();
+    ggml_init_params p{};
+    p.mem_size = ggml_tensor_overhead() * 8;
+    p.no_alloc = true;
+    hy_ctx = ggml_init(p);
+    pf_chunk = 4096;
+    if (const char * e = getenv("NEMO_PF_CHUNK")) pf_chunk = std::max(UBATCH, atoi(e));
+    const int PF = pf_chunk;
+    h_streams = ggml_new_tensor_2d(hy_ctx, GGML_TYPE_F32, n_stream, (int64_t) n_embd * PF);
+    c_lat  = ggml_new_tensor_2d(hy_ctx, GGML_TYPE_F32, L, PF);
+    c_part = ggml_new_tensor_2d(hy_ctx, GGML_TYPE_F32, L, PF);
+    c_corr = ggml_new_tensor_2d(hy_ctx, GGML_TYPE_F32, L, PF);
+    c_sh   = ggml_new_tensor_2d(hy_ctx, GGML_TYPE_F32, n_embd, PF);
+    hy_buf = ggml_backend_alloc_ctx_tensors(hy_ctx, gpu);
+    if (!hy_buf) throw std::runtime_error("nemochonk: cannot allocate the offload carries");
+    ggml_backend_buffer_clear(hy_buf, 0);
+    const size_t hy_bytes = ggml_backend_buffer_get_size(hy_buf);
+    avail = avail > hy_bytes ? avail - hy_bytes : 0;
+
+    std::vector<bool> mask((size_t) hp.n_layer, false);
+    for (int il = 0; il < n_main; ++il) mask[(size_t) il] = np.n_ff_exp[(size_t) il] > 0;
+    ecache = std::make_unique<ExpertCache>(gpu, model, (int) hp.n_layer, (int) hp.n_expert,
+                                           (int) hp.n_expert_used, avail, false, &mask);
+    HybridExperts::Config hc;
+    hc.n_layer = (int) hp.n_layer;  hc.n_expert = (int) hp.n_expert;  hc.n_used = (int) hp.n_expert_used;
+    hc.n_in = L;  hc.n_out = L;
+    hx = std::make_unique<HybridExperts>(model, *ecache, gpu, cpu, hc,
+        [this](ggml_context * ctx, int, ggml_tensor * x, const HybridExperts::Ids & ids, const HybridExperts::Weights & w) {
+            ggml_tensor * up = ggml_mul_mat_id(ctx, w.up, x, ids.up);       // [F, 1, P]
+            return ggml_mul_mat_id(ctx, w.down, relu2(ctx, up), ids.down);  // [L, 1, P]
+        });
+    p.mem_size = ggml_tensor_overhead() * 2 * (UBATCH + 1);
+    hv_ctx = ggml_init(p);
+
+    const size_t nu = hp.n_expert_used;
+    ggml_backend_buffer_type_t hb = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(gpu));
+    if (!hb) hb = ggml_backend_cpu_buffer_type();
+    hpin_buf = ggml_backend_buft_alloc_buffer(hb, (nu * 2 + (size_t) L * 2) * PF * 4 + 64);
+    if (!hpin_buf) throw std::runtime_error("nemochonk: cannot allocate host staging");
+    char * hp0 = (char *) ggml_backend_buffer_get_base(hpin_buf);
+    h_sel  = (int32_t *) hp0;           hp0 += nu * PF * 4;
+    h_w    = (float *) hp0;             hp0 += nu * PF * 4;
+    h_lat  = (float *) hp0;             hp0 += (size_t) L * PF * 4;
+    h_corr = (float *) hp0;
+}
+
+// One forward, layer by layer (see hx). Same results and outputs as forward().
+void NemoEngine::Impl::forward_hybrid(const int32_t * toks, int T, bool want_logits, int base) {
+    using clk = std::chrono::steady_clock;
+    static const bool prof = getenv("NEMO_PROF") != nullptr;
+    const auto t0 = clk::now();
+    const int L = (int) np.moe_latent, nu = (int) hp.n_expert_used, n_main = (int) hp.n_main();
+    const int n_kv_now = std::min(pad_to(n_past + T, KV_PAD), n_ctx);
+    kept.ok = false;   // the scheduler is reset below
+
+    // per-T views HybridExperts reads and writes (it keys its graphs on them;
+    // a decode or verify step only, so few)
+    static const bool pf_split = getenv("NEMO_PF_SPLIT") != nullptr;   // the GPU/CPU split for prompts too (comparison)
+    static std::pair<ggml_tensor *, ggml_tensor *> no_views;
+    auto & views = T <= 8 || pf_split ? hv[T] : no_views;
+    if (&views != &no_views && !views.first) {
+        views.first  = ggml_view_2d(hv_ctx, c_lat,  L, T, c_lat->nb[1],  0);
+        views.second = ggml_view_2d(hv_ctx, c_part, L, T, c_part->nb[1], 0);
+        ggml_backend_view_init(views.first);
+        ggml_backend_view_init(views.second);
+    }
+
+    // A prompt (T > 8) runs layer-major: each layer's segment graphs over
+    // UBATCH sub-chunks [off, off + S), then its experts once over all T, on
+    // the GPU. A decode or verify step is one sub-chunk (off 0, S = T).
+    const bool big = T > 8 && !pf_split;
+    int off = 0, S = T;
+    if (big && (fw_snap || fw_all_logits)) throw std::runtime_error("nemochonk: a snapshot/verify forward is not a prompt");
+    const size_t meta = ggml_tensor_overhead() * GRAPH_NODES + ggml_graph_overhead_custom(GRAPH_NODES, false);
+    if (seg_meta.size() < meta) seg_meta.resize(meta);
+    auto new_gr = [&](bool attn) {
+        Gr g;
+        g.T = S; g.pos0 = n_past + off; g.n_kv = std::min(pad_to(g.pos0 + S, KV_PAD), n_ctx);
+        ggml_init_params ip{};
+        ip.mem_size = meta; ip.mem_buffer = seg_meta.data(); ip.no_alloc = true;
+        g.ctx = ggml_init(ip);
+        g.gf  = ggml_new_graph_custom(g.ctx, GRAPH_NODES, false);
+        if (attn) {
+            g.mask = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F16, g.n_kv, S);
+            ggml_set_input(g.mask);
+            g.kv_idx = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I64, S);
+            ggml_set_input(g.kv_idx);
+        }
+        g.streams = ggml_view_2d(g.ctx, h_streams, n_stream, (int64_t) n_embd * S, h_streams->nb[1],
+                                 (size_t) n_embd * off * h_streams->nb[1]);
+        return g;
+    };
+    // the carries' columns of the current sub-chunk
+    auto cols = [&](Gr & g, ggml_tensor * t) {
+        return ggml_view_2d(g.ctx, t, t->ne[0], g.T, t->nb[1], (size_t) off * t->nb[1]);
+    };
+    auto save_streams = [&](Gr & g) {
+        ggml_build_forward_expand(g.gf, ggml_cpy(g.ctx, g.streams,
+                ggml_view_2d(g.ctx, h_streams, n_stream, (int64_t) n_embd * g.T, h_streams->nb[1],
+                             (size_t) n_embd * off * h_streams->nb[1])));
+    };
+    auto alloc = [&](Gr & g) {
+        ggml_backend_sched_reset(sched);
+        ++sched_epoch;
+        if (!ggml_backend_sched_alloc_graph(sched, g.gf))
+            throw std::runtime_error("nemochonk: cannot allocate a layer graph");
+        if (g.mask) set_graph_inputs(g);
+    };
+    auto run = [&](Gr & g) {
+        if (ggml_backend_sched_graph_compute(sched, g.gf) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("nemochonk: layer graph compute failed");
+    };
+    // layer il's routed sum: the GPU's share plus the CPU's, then the tail
+    auto finish_moe = [&](Gr & g, int il) {
+        // (a prompt has no CPU share)
+        ggml_tensor * sum = big ? cols(g, c_part) : ggml_add(g.ctx, cols(g, c_part), cols(g, c_corr));
+        ggml_tensor * y = moe_tail(g, il, sum, cols(g, c_sh));
+        hc_write(g, W("blk.%d.hc_ffn_mix.weight", il), W("blk.%d.hc_ffn_write.weight", il), y);
+    };
+
+    double t_seg = 0, t_exp = 0, t_wait = 0;
+    // ---- token embeddings ----
+    for (off = 0; off < T; off += S) {
+        S = big ? std::min(UBATCH, T - off) : T;
+        Gr g = new_gr(false);
+        Embd emb;
+        g.streams = embed(g, base + off, emb);
+        save_streams(g);
+        alloc(g);
+        set_embd_inputs(toks + off, S, emb);
+        run(g);
+        ggml_free(g.ctx);
+    }
+    off = 0; S = T;
+
+    // ---- the layers ----
+    const int fetch = T > 8 ? (1 << 30) : 0;   // a prompt chunk (NEMO_PF_SPLIT): bring its experts in; a decode: refill after
+    // layer il's graph, up to its router (the previous layer's routed tail first)
+    auto build_layer = [&](Gr & g, int il) -> Route {
+        const bool has_moe = np.n_ff_exp[(size_t) il] > 0;
+        const bool has_ffn = has_moe || np.n_ff[(size_t) il] > 0;
+        if (il > 0 && np.n_ff_exp[(size_t) il - 1] > 0) finish_moe(g, il - 1);
+        ggml_tensor * cur = hc_read(g, W("blk.%d.hc_attn_read.weight", il), W("blk.%d.attn_norm.weight", il));
+        ggml_tensor * routed = has_moe ? hc_read(g, W("blk.%d.hc_moe_read.weight", il),
+                                                 W("blk.%d.ffn_pre_exp_norm.weight", il)) : nullptr;
+        cur = is_attn(il) ? mqa(g, il, cur) : gdp(g, il, cur);
+        hc_write(g, W("blk.%d.hc_attn_mix.weight", il), W("blk.%d.hc_attn_write.weight", il), cur);
+        Route r{};
+        if (has_ffn) {
+            cur = hc_read(g, W("blk.%d.hc_ffn_read.weight", il), W("blk.%d.ffn_norm.weight", il));
+            if (has_moe) {
+                r = route(g, il, routed);
+                r.sel = ggml_cont(g.ctx, r.sel);   // top-k is a view into the full argsort: rows n_exp apart
+                ggml_set_output(r.sel);
+                ggml_set_output(r.wts);
+                ggml_build_forward_expand(g.gf, r.sel);
+                ggml_build_forward_expand(g.gf, ggml_cpy(g.ctx, r.latent, cols(g, c_lat)));
+                ggml_build_forward_expand(g.gf, ggml_cpy(g.ctx, shared_expert(g, il, cur), cols(g, c_sh)));
+            } else {
+                hc_write(g, W("blk.%d.hc_ffn_mix.weight", il), W("blk.%d.hc_ffn_write.weight", il), dense(g, il, cur));
+            }
+        }
+        save_streams(g);
+        return r;
+    };
+    if (big) {
+        for (int il = 0; il < n_main; ++il) {
+            const auto ts = clk::now();
+            const bool has_moe = np.n_ff_exp[(size_t) il] > 0;
+            for (off = 0; off < T; off += S) {
+                S = std::min(UBATCH, T - off);
+                Gr g = new_gr(is_attn(il));
+                const Route r = build_layer(g, il);
+                alloc(g);
+                run(g);
+                if (has_moe) {
+                    ggml_backend_tensor_get(r.sel, h_sel + (size_t) off * nu, 0, (size_t) nu * S * sizeof(int32_t));
+                    ggml_backend_tensor_get(r.wts, h_w   + (size_t) off * nu, 0, (size_t) nu * S * sizeof(float));
+                }
+                ggml_free(g.ctx);
+            }
+            off = 0; S = T;
+            const auto te = clk::now();
+            t_seg += std::chrono::duration<double, std::milli>(te - ts).count();
+            if (!has_moe) continue;
+            hx->run_gpu(il, T, h_sel, h_w, c_lat, c_part, UBATCH);   // (columns 0..T of the carries)
+            t_exp += std::chrono::duration<double, std::milli>(clk::now() - te).count();
+        }
+        // the last layer's tail and the outputs, per sub-chunk
+        if (fw_hidden) hid.resize((size_t) n_embd * T);
+        for (off = 0; off < T; off += S) {
+            S = std::min(UBATCH, T - off);
+            const bool last = off + S >= T;
+            if (!fw_hidden && !last) continue;
+            Gr g = new_gr(false);
+            if (np.n_ff_exp[(size_t) n_main - 1] > 0) finish_moe(g, n_main - 1);
+            ggml_tensor * out = nullptr, * h_out = nullptr;
+            head(g, want_logits && last, out, h_out);
+            alloc(g);
+            run(g);
+            if (out) {
+                logits.resize((size_t) hp.n_vocab);
+                ggml_backend_tensor_get(out, logits.data(), 0, logits.size() * sizeof(float));
+            }
+            if (h_out) ggml_backend_tensor_get(h_out, hid.data() + (size_t) off * n_embd, 0, (size_t) n_embd * S * sizeof(float));
+            ggml_free(g.ctx);
+        }
+        n_past += T;
+        kv_toks.insert(kv_toks.end(), toks, toks + T);
+        if (prof) {
+            const auto & st = hx->stats();
+            fprintf(stderr, "[nemo prompt T=%d %.1f ms: segments %.1f experts %.1f | pairs %llu, expert fetches %llu]\n",
+                    T, std::chrono::duration<double, std::milli>(clk::now() - t0).count(), t_seg, t_exp,
+                    (unsigned long long) st.gpu_pairs, (unsigned long long) st.fetched);
+            hx->reset_stats();
+        }
+        return;
+    }
+
+    // the first step after a prompt: give every layer back its share of the cache
+    static const bool no_rewarm = getenv("NEMO_NO_REWARM") != nullptr;
+    if (hx->rewarm_pending() && !no_rewarm) {
+        const auto tr = clk::now();
+        const int n = hx->rewarm();
+        if (prof) fprintf(stderr, "[nemo rewarm: %d expert fetches, %.1f ms]\n", n,
+                          std::chrono::duration<double, std::milli>(clk::now() - tr).count());
+    }
+
+    const bool idx_on = n_past + T > (int) np.idx_top_k;
+    const bool keep = T <= MAX_DRAFT + 1 && getenv("NEMO_NO_REUSE") == nullptr;
+    const bool snap = fw_snap && T > 1;
+    if (seg_keep.size() != (size_t) n_main * (MAX_DRAFT + 1)) seg_keep.resize((size_t) n_main * (MAX_DRAFT + 1));
+    for (int il = 0; il < n_main; ++il) {
+        const auto ts = clk::now();
+        const bool has_moe = np.n_ff_exp[(size_t) il] > 0;
+        ggml_tensor * sel_t = nullptr, * wts_t = nullptr;
+        Gr g;
+        if (keep) {
+            SegKeep & k = seg_keep[(size_t) (T - 1) * n_main + il];
+            if (k.gf && (is_attn(il) ? k.n_kv != n_kv_now || k.idx_on != idx_on || k.attn_mode != attn_mode
+                                     : k.snap != snap))
+                free_seg(k);
+            if (!k.gf) {
+                if (k.meta.size() < meta) k.meta.resize(meta);
+                g.T = T; g.n_kv = n_kv_now; g.pos0 = n_past;
+                ggml_init_params ip{};
+                ip.mem_size = meta; ip.mem_buffer = k.meta.data(); ip.no_alloc = true;
+                g.ctx = ggml_init(ip);
+                g.gf  = ggml_new_graph_custom(g.ctx, GRAPH_NODES, false);
+                if (is_attn(il)) {
+                    g.mask = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F16, g.n_kv, T);
+                    ggml_set_input(g.mask);
+                    g.kv_idx = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I64, T);
+                    ggml_set_input(g.kv_idx);
+                }
+                g.streams = ggml_view_2d(g.ctx, h_streams, n_stream, (int64_t) n_embd * T, h_streams->nb[1], 0);
+                const Route r = build_layer(g, il);
+                k.ctx = g.ctx; k.gf = g.gf; k.mask = g.mask; k.kv_idx = g.kv_idx; k.sel = r.sel; k.wts = r.wts;
+                k.n_kv = n_kv_now; k.idx_on = idx_on; k.attn_mode = attn_mode; k.snap = snap;
+                k.ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
+                if (!ggml_gallocr_alloc_graph(k.ga, k.gf))
+                    throw std::runtime_error("nemochonk: cannot allocate a kept layer graph");
+            }
+            g.T = T; g.n_kv = k.n_kv; g.pos0 = n_past; g.mask = k.mask; g.kv_idx = k.kv_idx;
+            if (g.mask) set_graph_inputs(g);
+            if (ggml_backend_graph_compute_async(gpu, k.gf) != GGML_STATUS_SUCCESS)
+                throw std::runtime_error("nemochonk: layer graph compute failed");
+            sel_t = k.sel; wts_t = k.wts;
+            g.ctx = nullptr;
+        } else {
+            g = new_gr(is_attn(il));
+            const Route r = build_layer(g, il);
+            alloc(g);
+            run(g);
+            sel_t = r.sel; wts_t = r.wts;
+        }
+        if (has_moe) {
+            // queued behind the graph (a kept one runs on the GPU stream directly)
+            ggml_backend_t rb = keep ? gpu : ggml_backend_sched_get_tensor_backend(sched, sel_t);
+            ggml_backend_tensor_get_async(rb, sel_t, h_sel, 0, (size_t) nu * T * sizeof(int32_t));
+            ggml_backend_tensor_get_async(rb, wts_t, h_w,   0, (size_t) nu * T * sizeof(float));
+            ggml_backend_tensor_get_async(gpu, c_lat, h_lat, 0, (size_t) L * T * sizeof(float));
+        }
+        ggml_backend_synchronize(gpu);
+        if (g.ctx) ggml_free(g.ctx);
+        const auto te = clk::now();
+        t_seg += std::chrono::duration<double, std::milli>(te - ts).count();
+        if (!has_moe) continue;
+        const bool cpu_any = hx->run(il, T, h_sel, h_w, views.first, h_lat, views.second, h_corr, fetch);
+        if (!cpu_any) std::fill(h_corr, h_corr + (size_t) L * T, 0.0f);
+        const auto tw = clk::now();
+        ggml_backend_synchronize(gpu);
+        t_wait += std::chrono::duration<double, std::milli>(clk::now() - tw).count();
+        // queued ahead of the next layer's graph; h_corr is not written again before that one's wait
+        ggml_backend_tensor_set_async(gpu, c_corr, h_corr, 0, (size_t) L * T * sizeof(float));
+        t_exp += std::chrono::duration<double, std::milli>(clk::now() - te).count();
+    }
+
+    // ---- the last tail and the outputs ----
+    Gr g = new_gr(false);
+    if (np.n_ff_exp[(size_t) n_main - 1] > 0) finish_moe(g, n_main - 1);
+    ggml_tensor * out = nullptr, * h_out = nullptr;
+    head(g, want_logits, out, h_out);
+    alloc(g);
+    run(g);
+    if (out) {
+        logits.resize((size_t) hp.n_vocab * (fw_all_logits ? T : 1));
+        ggml_backend_tensor_get(out, logits.data(), 0, logits.size() * sizeof(float));
+    }
+    if (h_out) {
+        hid.resize((size_t) n_embd * T);
+        ggml_backend_tensor_get(h_out, hid.data(), 0, hid.size() * sizeof(float));
+    }
+    ggml_free(g.ctx);
+    if (fw_snap && T > 1) snap_T = T;
+    n_past += T;
+    kv_toks.insert(kv_toks.end(), toks, toks + T);
+    if (T <= 8) hx->refill();
+    if (prof) {
+        const auto & st = hx->stats();
+        fprintf(stderr, "[nemo hybrid T=%d %.1f ms: segments %.1f experts %.1f (cpu %.1f, gpu wait %.1f) | pairs gpu %llu cpu %llu fetched %llu]\n",
+                T, std::chrono::duration<double, std::milli>(clk::now() - t0).count(), t_seg, t_exp, st.cpu_ms, t_wait,
+                (unsigned long long) st.gpu_pairs, (unsigned long long) st.cpu_pairs, (unsigned long long) st.fetched);
+        hx->reset_stats();
     }
 }
 
@@ -1224,8 +1639,8 @@ const std::vector<float> & NemoEngine::decode(const std::vector<int32_t> & token
         if (m.attn_mode == 0) { m.logits = ref; }   // (the state is mode 1's either way)
         return m.logits;
     }
-    for (int i = 0; i < n; i += UBATCH) {
-        const int t = std::min(UBATCH, n - i);
+    for (int i = 0; i < n; i += m.pf_chunk) {
+        const int t = std::min(m.pf_chunk, n - i);
         m.forward(tokens.data() + i, t, i + t >= n, i);
         if (m.progress_cb && n > 1) m.progress_cb(i + t, n);
     }
@@ -1235,8 +1650,8 @@ const std::vector<float> & NemoEngine::decode(const std::vector<int32_t> & token
 
 void NemoEngine::prefill(const std::vector<int32_t> & tokens) {
     const int n = (int) tokens.size();
-    for (int i = 0; i < n; i += UBATCH) {
-        const int t = std::min(UBATCH, n - i);
+    for (int i = 0; i < n; i += impl_->pf_chunk) {
+        const int t = std::min(impl_->pf_chunk, n - i);
         impl_->forward(tokens.data() + i, t, false, i);
         if (impl_->progress_cb) impl_->progress_cb(i + t, n);
     }

@@ -99,8 +99,16 @@ ExpertCache::ExpertCache(ggml_backend_t gpu_backend, Model & model,
     // is left unserved exactly like another device's layer, so every consumer
     // that already checks serves() skips it.
     auto owns = [&](int il) {
-        return (!layer_mask || (*layer_mask)[(size_t) il]) && role_tensor(model, GATE, il) != nullptr;
+        return (!layer_mask || (*layer_mask)[(size_t) il]) && role_tensor(model, UP, il) != nullptr;
     };
+    // Roles the experts have: gate/up/down (SwiGLU), or up/down alone (an
+    // ungated activation such as relu^2). An absent role has no pool; asking
+    // about it answers for UP, so callers that check all three keep working.
+    has_gate_ = false;
+    for (int il = 0; il < n_layer && !has_gate_; ++il)
+        has_gate_ = role_tensor(model, UP, il) && role_tensor(model, GATE, il);
+    roles_ = has_gate_ ? std::vector<int>{ GATE, UP, DOWN } : std::vector<int>{ UP, DOWN };
+    for (int r = 0; r < N_ROLE; ++r) layer_pool_[r].assign(n_layer, -1);
 
     backend_ = gpu_backend;
     if (getenv("QWEN_SYNC_FETCH")) async_fetch_ = false;   // A/B: force synchronous H2D
@@ -127,7 +135,7 @@ ExpertCache::ExpertCache(ggml_backend_t gpu_backend, Model & model,
             fprintf(stderr, "expert cache: direct (unbuffered) SSD reads — OS page cache bypassed\n");
         }
 #endif
-        for (int r = 0; r < N_ROLE; ++r) {
+        for (int r : roles_) {
             foff_[r].assign(n_layer, 0);
             fpath_[r].assign(n_layer, std::string());
             for (int il = 0; il < n_layer; ++il) {
@@ -145,8 +153,7 @@ ExpertCache::ExpertCache(ggml_backend_t gpu_backend, Model & model,
     // distinct weights, so they must never land in the same pool.
     struct Sig { int role; int type; int64_t ne0, ne1; size_t slab; int n_layers; };
     std::vector<Sig> sigs;
-    for (int r = 0; r < N_ROLE; ++r) {
-        layer_pool_[r].assign(n_layer, -1);
+    for (int r : roles_) {
         for (int il = 0; il < n_layer; ++il) {
             if (!owns(il)) continue;      // another device's layer: stays -1
             ggml_tensor * t = role_tensor(model, (Role) r, il);
@@ -183,7 +190,7 @@ ExpertCache::ExpertCache(ggml_backend_t gpu_backend, Model & model,
     // planned set: slots per pool = planned experts whose (role, layer) maps here
     std::vector<int> planned_slots(sigs.size(), 0);
     if (planned) {
-        for (int r = 0; r < N_ROLE; ++r)
+        for (int r : roles_)
             for (int il = 0; il < n_layer; ++il) {
                 const int sidx = layer_pool_[r][il];
                 if (sidx < 0) continue;
@@ -327,7 +334,7 @@ int ExpertCache::min_slots() const {
 int ExpertCache::capacity(int layer) const {
     if (!serves(layer)) return 0;
     int m = INT32_MAX;
-    for (int r = 0; r < N_ROLE; ++r) {
+    for (int r : roles_) {
         const Pool & p = pools_[layer_pool_[r][layer]];
         // With quotas on, the layer can only hold its quota before it starts
         // recycling its own slots -- that, not the pool size, is what an
@@ -342,7 +349,7 @@ int ExpertCache::capacity(int layer) const {
 int ExpertCache::quota_of(int layer) const {
     if (!serves(layer)) return 0;
     int m = INT32_MAX;
-    for (int r = 0; r < N_ROLE; ++r) {
+    for (int r : roles_) {
         const Pool & p = pools_[layer_pool_[r][layer]];
         m = std::min(m, p.quota[layer] >= 0 ? p.quota[layer] : p.n_slots);
     }
@@ -379,11 +386,11 @@ void ExpertCache::compute_quota(std::vector<int> & quota) const {
     auto take = [&](int il) {
         if (!serves(il)) return false;      // layer belongs to another device
         int pi[N_ROLE];
-        for (int r = 0; r < N_ROLE; ++r) {
+        for (int r : roles_) {
             pi[r] = layer_pool_[r][il];
             if (rem[pi[r]] <= 0) return false;
         }
-        for (int r = 0; r < N_ROLE; ++r) rem[pi[r]]--;
+        for (int r : roles_) rem[pi[r]]--;
         return true;
     };
 
@@ -435,7 +442,7 @@ void ExpertCache::rebalance(size_t fill_budget) {
     size_t moved = 0;
     for (int il = 0; il < n_layer_; ++il) {
         if (!serves(il)) continue;
-        for (int r = 0; r < N_ROLE; ++r) {
+        for (int r : roles_) {
             Pool & pool = pools_[layer_pool_[r][il]];
             if (pool.quota[il] != quota[il]) { pool.quota[il] = quota[il]; ++moved; }
         }
@@ -456,10 +463,10 @@ void ExpertCache::rebalance(size_t fill_budget) {
         if (seen[il] >= quota[il]) continue;
         seen[il]++;
         bool all = true;
-        for (int r = 0; r < N_ROLE; ++r)
+        for (int r : roles_)
             all = all && pools_[layer_pool_[r][il]].key2slot.count(key);
         if (all) continue;
-        for (int r = 0; r < N_ROLE; ++r) {
+        for (int r : roles_) {
             Pool & pool = pools_[layer_pool_[r][il]];
             if (!pool.key2slot.count(key)) install(pool, key, il, ex, (Role) r);
         }
@@ -653,7 +660,7 @@ void ExpertCache::fetch_parallel(int layer, std::vector<FetchJob> & jobs) {
     if (!use_coal) {
         singles = jobs;
     } else {
-        for (int r = 0; r < N_ROLE; ++r) {
+        for (int r : roles_) {
             std::vector<const FetchJob *> rj;
             for (const auto & j : jobs) if (j.role == r) rj.push_back(&j);
             if (rj.empty()) continue;
@@ -900,17 +907,19 @@ void ExpertCache::fetch_parallel(int layer, std::vector<FetchJob> & jobs) {
 
 bool ExpertCache::resident(Role role, int layer, int expert) const {
     if (!serves(layer)) return false;   // another device's layer
+    role = present(role);
     const Pool & pool = pools_[layer_pool_[role][layer]];
     return pool.key2slot.find(layer * n_expert_ + expert) != pool.key2slot.end();
 }
 
 const int32_t * ExpertCache::slot_of_row(Role role, int layer) const {
+    role = present(role);
     const Pool & pool = pools_[layer_pool_[role][layer]];
     return &pool.slot_of[(size_t) layer * n_expert_];
 }
 
 void ExpertCache::touch(Role role, int layer, int expert) {
-    if (!serves(layer)) return;
+    if (!serves(layer) || role != present(role)) return;   // an absent role: UP's touch counts
     Pool & pool = pools_[layer_pool_[role][layer]];
     const int key = layer * n_expert_ + expert;
     auto it = pool.key2slot.find(key);
@@ -972,7 +981,7 @@ size_t ExpertCache::load_prefetch(const std::string & path) {
     std::vector<Ent> ents;
     int r, l, e; unsigned long long c;
     while (fscanf(f, "%d %d %d %llu", &r, &l, &e, &c) == 4) {
-        if (r >= 0 && r < N_ROLE && l >= 0 && l < n_layer_ && e >= 0 && e < n_expert_ && serves(l))
+        if (r >= 0 && r < N_ROLE && (r != GATE || has_gate_) && l >= 0 && l < n_layer_ && e >= 0 && e < n_expert_ && serves(l))
             ents.push_back({ r, l, e, c });   // a profile covers the whole model;
                                               // take only this device's layers
     }
@@ -1065,7 +1074,7 @@ void ExpertCache::dump_layer_stats(const char * tag) const {
 
 void ExpertCache::ensure_resident(int layer, int expert) {
     if (!serves(layer)) return;
-    for (int r = 0; r < N_ROLE; ++r) {
+    for (int r : roles_) {
         Pool & pool = pools_[layer_pool_[r][layer]];
         const int key = layer * n_expert_ + expert;
         if (pool.key2slot.find(key) == pool.key2slot.end()) {
@@ -1084,17 +1093,22 @@ void ExpertCache::ensure(int layer, const int32_t * expert_ids, int n,
         throw std::runtime_error("ExpertCache::ensure on layer " + std::to_string(layer) +
                                  " which this device does not serve");
     Pool * pools3[N_ROLE] = {
-        &pools_[layer_pool_[GATE][layer]],
+        has_gate_ ? &pools_[layer_pool_[GATE][layer]] : nullptr,
         &pools_[layer_pool_[UP][layer]],
         &pools_[layer_pool_[DOWN][layer]],
     };
-    int32_t * outs[N_ROLE] = { slot_gate, slot_up, slot_down };
+    // no gate role: its slot ids are UP's, for callers that pass all three
+    int32_t * outs[N_ROLE] = { has_gate_ ? slot_gate : nullptr, slot_up, slot_down };
+    struct GateCopy {
+        int32_t * g; const int32_t * u; int n;
+        ~GateCopy() { if (g) for (int i = 0; i < n; ++i) g[i] = u[i]; }
+    } gate_copy{ has_gate_ ? nullptr : slot_gate, slot_up, n };
 
     // RAM source: sequential is fine (memcpy is fast).
     if (!ssd_) {
         for (int i = 0; i < n; ++i) {
             const int e = (int) expert_ids[i];
-            for (int r = 0; r < N_ROLE; ++r)
+            for (int r : roles_)
                 outs[r][i] = slot_for(*pools3[r], layer, e, (Role) r);
         }
         return;
@@ -1106,7 +1120,7 @@ void ExpertCache::ensure(int layer, const int32_t * expert_ids, int n,
     for (int i = 0; i < n; ++i) {
         const int e = (int) expert_ids[i];
         const int key = layer * n_expert_ + e;
-        for (int r = 0; r < N_ROLE; ++r) {
+        for (int r : roles_) {
             Pool & pool = *pools3[r];
             pool.count[key]++;
             auto it = pool.key2slot.find(key);

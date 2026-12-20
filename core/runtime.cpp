@@ -2,6 +2,7 @@
 #include "model.h"
 #include "ngram_table.h"
 #include "expert_cache.h"
+#include "hybrid_experts.h"
 #include "inkling.h"
 #include "nemochonk.h"
 
@@ -181,6 +182,9 @@ struct Runtime::Impl {
     // so single-GPU code reads exactly as it did before the split.
     std::vector<std::unique_ptr<ExpertCache>> ecaches;
     ExpertCache *         ecache = nullptr;
+    // cpu-miss decode: the routed experts split between the cache (GPU) and
+    // the RAM copy (CPU), the engine's part shared with the other engines
+    std::unique_ptr<HybridExperts> hx;
     // The cache holding `il`'s experts: the one on the device that computes it.
     // Prefill runs its expert matmuls at the pool, like decode does. Routing
     // prefill to the layer's compute device instead was tried and measured: it
@@ -319,7 +323,7 @@ struct Runtime::Impl {
     ggml_backend_buffer_t hy_pin = nullptr;
     // Segment graphs kept across tokens (see decode_cached): built and
     // allocated once, recomputed every token, so ggml-cuda can replay them as
-    // CUDA graphs. hy_a per layer, hy_b per (layer, resident experts).
+    // CUDA graphs. hy_a per layer; the expert graphs are HybridExperts'.
     struct HyGraph {
         ggml_context * ctx = nullptr;
         ggml_cgraph  * gf  = nullptr;
@@ -331,28 +335,19 @@ struct Runtime::Impl {
         int            nkv = 0;
         ggml_tensor  * pos = nullptr, * mask = nullptr, * kvidx = nullptr;
     };
-    std::vector<HyGraph> hy_a, hy_b;
-    // kept CPU expert graphs, per (layer, number of CPU experts)
-    struct CpuGraph {
-        ggml_context * ctx = nullptr;
-        ggml_cgraph  * gf  = nullptr;
-        ggml_gallocr_t galloc = nullptr;
-        ggml_tensor  * xin = nullptr, * idt = nullptr, * wt = nullptr, * res = nullptr;
-    };
-    std::vector<CpuGraph> cpu_g;
+    std::vector<HyGraph> hy_a;
     static const int HY_KV_BUCKET = 256;   // attention seg A is rebuilt once per bucket
     ggml_fp16_t * pin_mask = nullptr;      // [n_ctx]
     int32_t     * pin_pos  = nullptr;      // [4] (M-RoPE needs 4 per token)
     int64_t     * pin_kvidx = nullptr;     // [1]
     static const int HY_CACHED = 1024;   // nodes per kept graph
-    int32_t * pin_sel = nullptr, * pin_ids = nullptr;   // [n_used], [3*n_used]
-    float   * pin_w = nullptr, * pin_gw = nullptr;      // [n_used], [n_used]
+    int32_t * pin_sel = nullptr;   // [n_used]
+    float   * pin_w = nullptr;     // [n_used]
     float   * pin_x = nullptr, * pin_corr = nullptr;    // [n_embd], [n_embd]
     uint64_t       cm_gpu = 0, cm_cpu = 0;    // decode experts computed on each side
     double         cm_cpu_ms = 0, cm_wait_ms = 0;
-    double         cm_a_ms = 0, cm_split_ms = 0, cm_b_ms = 0, cm_add_ms = 0;   // breakdown
+    double         cm_a_ms = 0, cm_b_ms = 0, cm_add_ms = 0;   // breakdown
     int            cm_refill = 4;             // experts pulled into VRAM per token
-    std::unordered_map<int, uint32_t> cm_miss_count;   // layer*n_expert+e -> CPU runs
     // The routed experts `ids` (weights `w`) of layer il applied to the host
     // copy of its FFN input `x`, summed into `out` [n_embd] on the CPU.
     void cpu_experts(int il, const float * x, const std::vector<int32_t> & ids,
@@ -561,10 +556,10 @@ struct Runtime::Impl {
                 fprintf(stderr,
                     "cpu-miss decode: %llu experts on the GPU, %llu on the CPU (%.1f%%); "
                     "CPU %.1f ms total, then waited %.1f ms for the GPU\n"
-                    "cpu-miss breakdown (ms total): segA %.1f, split/readback %.1f, segB build+launch %.1f, add %.1f\n",
+                    "cpu-miss breakdown (ms total): segA %.1f, experts + segB %.1f, add %.1f\n",
                     (unsigned long long) cm_gpu, (unsigned long long) cm_cpu,
                     100.0 * (double) cm_cpu / (double) (cm_gpu + cm_cpu), cm_cpu_ms, cm_wait_ms,
-                    cm_a_ms, cm_split_ms, cm_b_ms, cm_add_ms);
+                    cm_a_ms, cm_b_ms, cm_add_ms);
             if (dc_tokens)
                 fprintf(stderr,
                     "decode_cached prof: %llu tok, wall %.2f ms/tok, gpu-compute %.2f ms/tok (%.0f%%), host %.2f ms/tok\n",
@@ -593,6 +588,7 @@ struct Runtime::Impl {
                 }
             }
         }
+        hx.reset();   // its graphs read the caches' pools
         ecaches.clear();
         ecache = nullptr;
         if (m_galloc)       ggml_gallocr_free(m_galloc);
@@ -629,15 +625,11 @@ struct Runtime::Impl {
         // split/ssd mode; in single-backend mode Model owns and frees the weights.
         for (auto b : expert_cpu_bufs) if (b) ggml_backend_buffer_free(b);
         if (hy_pin)         ggml_backend_buffer_free(hy_pin);
-        for (auto * v : { &hy_a, &hy_b })
+        for (auto * v : { &hy_a })
             for (auto & g : *v) {
                 if (g.galloc) ggml_gallocr_free(g.galloc);
                 if (g.ctx)    ggml_free(g.ctx);
             }
-        for (auto & g : cpu_g) {
-            if (g.galloc) ggml_gallocr_free(g.galloc);
-            if (g.ctx)    ggml_free(g.ctx);
-        }
         if (cpu_backend)    ggml_backend_free(cpu_backend);
         if (weights_buf_owned)
             for (auto b : weights_bufs) if (b) ggml_backend_buffer_free(b);
@@ -3823,48 +3815,8 @@ ggml_tensor * Runtime::Impl::build_moe_cached(ggml_context * ctx, ggml_cgraph * 
 // cross. One small graph per call: mul_mat_id over the selected rows only.
 void Runtime::Impl::cpu_experts(int il, const float * x, const std::vector<int32_t> & ids,
                                 const std::vector<float> & w, std::vector<float> & out) {
-    const auto & hp = model.hparams();
-    const int n_embd = hp.n_embd;
-    const int n = (int) ids.size();
-    out.assign(n_embd, 0.0f);
-    if (n == 0) return;
-
-    // One kept graph per (layer, expert count), like the GPU segments: built
-    // and allocated once, only its three inputs change.
-    const int n_used = (int) hp.n_expert_used;
-    if (cpu_g.size() != (size_t) hp.n_layer * (n_used + 1)) cpu_g.assign((size_t) hp.n_layer * (n_used + 1), CpuGraph{});
-    CpuGraph & g = cpu_g[(size_t) il * (n_used + 1) + n];
-    if (!g.gf) {
-        ggml_init_params gp{};
-        gp.mem_size = ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false);
-        gp.no_alloc = true;
-        g.ctx = ggml_init(gp);
-        g.gf  = ggml_new_graph_custom(g.ctx, 64, false);
-
-        g.xin = ggml_new_tensor_3d(g.ctx, GGML_TYPE_F32, n_embd, 1, 1);
-        g.idt = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, n, 1);
-        g.wt  = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, n, 1);
-        ggml_set_input(g.xin); ggml_set_input(g.idt); ggml_set_input(g.wt);
-
-        ggml_tensor * up   = ggml_mul_mat_id(g.ctx, W("blk.%d.ffn_up_exps.weight",   il), g.xin, g.idt);
-        ggml_tensor * gate = ggml_mul_mat_id(g.ctx, W("blk.%d.ffn_gate_exps.weight", il), g.xin, g.idt);
-        ggml_tensor * act  = ggml_swiglu_split(g.ctx, gate, up);                   // [ff_exp, n, 1]
-        ggml_tensor * experts = ggml_mul_mat_id(g.ctx, W("blk.%d.ffn_down_exps.weight", il), act, g.idt); // [n_embd, n, 1]
-        ggml_tensor * et  = ggml_cont(g.ctx, ggml_transpose(g.ctx, ggml_reshape_2d(g.ctx, experts, n_embd, n)));
-        g.res = ggml_mul_mat(g.ctx, et, g.wt);                                    // [n_embd, 1]
-        ggml_set_output(g.res);
-        ggml_build_forward_expand(g.gf, g.res);
-
-        g.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu_backend));
-        if (!ggml_gallocr_alloc_graph(g.galloc, g.gf))
-            throw std::runtime_error("cpu_experts: gallocr alloc failed");
-    }
-    ggml_backend_tensor_set(g.xin, x, 0, (size_t) n_embd * sizeof(float));
-    ggml_backend_tensor_set(g.idt, ids.data(), 0, (size_t) n * sizeof(int32_t));
-    ggml_backend_tensor_set(g.wt,  w.data(),   0, (size_t) n * sizeof(float));
-    if (ggml_backend_graph_compute(cpu_backend, g.gf) != GGML_STATUS_SUCCESS)
-        throw std::runtime_error("cpu_experts: compute failed");
-    ggml_backend_tensor_get(g.res, out.data(), 0, (size_t) n_embd * sizeof(float));
+    out.assign(model.hparams().n_embd, 0.0f);
+    if (!ids.empty()) hx->cpu_only(il, x, ids.data(), w.data(), (int) ids.size(), out.data());
 }
 
 void Runtime::Impl::setup_cpu_miss() {
@@ -3880,7 +3832,7 @@ void Runtime::Impl::setup_cpu_miss() {
     }
     {
         const size_t nu = hp.n_expert_used, ne = hp.n_embd;
-        const size_t bytes = (nu * 4 + nu * 3 + nu + ne * 2) * 4 + (size_t) n_ctx * 2 + 4 * 4 + 8 + 512;
+        const size_t bytes = (nu * 2 + ne * 2) * 4 + (size_t) n_ctx * 2 + 4 * 4 + 8 + 512;
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         ggml_backend_buffer_type_t hb = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
         if (!hb) hb = ggml_backend_get_default_buffer_type(cpu_backend);
@@ -3888,14 +3840,23 @@ void Runtime::Impl::setup_cpu_miss() {
         if (!hy_pin) return;
         char * p = (char *) ggml_backend_buffer_get_base(hy_pin);
         pin_sel  = (int32_t *) p; p += nu * 4;
-        pin_ids  = (int32_t *) p; p += nu * 3 * 4;
         pin_w    = (float *)   p; p += nu * 4;
-        pin_gw   = (float *)   p; p += nu * 4;
         pin_x    = (float *)   p; p += ne * 4;
         pin_corr = (float *)   p; p += ne * 4;
         pin_kvidx = (int64_t *) (((uintptr_t) p + 7) & ~(uintptr_t) 7); p = (char *) (pin_kvidx + 1);
         pin_pos  = (int32_t *) p; p += 4 * 4;
         pin_mask = (ggml_fp16_t *) p;
+    }
+    {
+        HybridExperts::Config hc;
+        hc.n_layer = (int) hp.n_layer;  hc.n_expert = (int) hp.n_expert;  hc.n_used = (int) hp.n_expert_used;
+        hc.n_in = (int) hp.n_embd;      hc.n_out = (int) hp.n_embd;
+        hx = std::make_unique<HybridExperts>(model, *ecache, backend, cpu_backend, hc,
+            [](ggml_context * ctx, int, ggml_tensor * x, const HybridExperts::Ids & ids, const HybridExperts::Weights & w) {
+                ggml_tensor * up   = ggml_mul_mat_id(ctx, w.up,   x, ids.up);
+                ggml_tensor * gate = ggml_mul_mat_id(ctx, w.gate, x, ids.gate);
+                return ggml_mul_mat_id(ctx, w.down, ggml_swiglu_split(ctx, gate, up), ids.down);
+            });
     }
     if (const char * r = getenv("QWEN_CPU_MISS_REFILL")) cm_refill = std::max(0, atoi(r));
     const int hw = std::max(1, (int) std::thread::hardware_concurrency());
@@ -5185,13 +5146,11 @@ const std::vector<float> & Runtime::Impl::decode_cached(int32_t token, const flo
         // without per-token inputs are built once and recomputed as the same
         // graph every token, which lets ggml-cuda record them as CUDA graphs
         // and replay them. That is seg A of a recurrent layer (no positions or
-        // mask) and seg B per (layer, number of resident experts). For seg A
+        // mask) and HybridExperts' expert graphs. For seg A
         // to stay one shape, it always adds p_corr, the previous layer's CPU
         // sum -- zeroed whenever there is none.
         ggml_backend_t be = gpus.empty() ? backend : gpus[0];
-        std::vector<float>   corr, cw, gw;
-        std::vector<int32_t> cids, gsg, gsu, gsd;
-        std::vector<int>     refill_cand;   // this token's CPU experts (layer*n_expert+e)
+        std::vector<float>   corr((size_t) n_embd, 0.0f);   // the CPU's share of a layer
         const int  HY_GRAPH  = 2048;        // throwaway segment graphs
         const bool can_cache = dump_layers.empty();
         // QSA's inputs are named graph inputs filled per token (set_qsa_inputs,
@@ -5199,7 +5158,6 @@ const std::vector<float> & Runtime::Impl::decode_cached(int32_t token, const flo
         // bucket), and PLE reads the per-token p_ple carry: both cacheable.
         const bool can_cache_attn = can_cache;
         if (hy_a.size() != (size_t) N) hy_a.assign((size_t) N, HyGraph{});
-        if (hy_b.size() != (size_t) N * (n_used + 1)) hy_b.assign((size_t) N * (n_used + 1), HyGraph{});
         ggml_backend_buffer_type_t gpu_buft = ggml_backend_get_default_buffer_type(be);
 
         using hclk = std::chrono::steady_clock;
@@ -5228,24 +5186,13 @@ const std::vector<float> & Runtime::Impl::decode_cached(int32_t token, const flo
         auto has_B = [&](int il, int nr) {
             return !hc_on || nr > 0 || Wopt("blk.%d.ffn_up_shexp.weight", il) != nullptr;
         };
-        auto build_B = [&](ggml_context * ctx, ggml_cgraph * gf, int il, int nr, HyGraph & g) {
-            ExpertCache * ec = ec_of(il);
+        // after the resident experts' weighted sum (HybridExperts builds it):
+        // the shared expert and the residual, into p_h, in the same graph
+        const HybridExperts::Tail tail_B = [&](ggml_context * ctx, ggml_cgraph * gf, int il, ggml_tensor * moe) {
+            if (!has_B(il, moe ? 1 : 0)) return;
             ggml_tensor * ffn_l = carry_ffn(il);
             ggml_tensor * h_new = hc_on ? nullptr : carry_res(il);   // hc: the block output alone
-            if (nr > 0) {
-                for (int r = 0; r < 3; ++r) {
-                    g.ids[r] = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, nr, 1);
-                    ggml_set_input(g.ids[r]);
-                }
-                g.w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nr, 1);
-                ggml_set_input(g.w);
-                ggml_tensor * x3   = ggml_reshape_3d(ctx, ffn_l, n_embd, 1, 1);
-                ggml_tensor * up   = ggml_mul_mat_id(ctx, ec->up(il),   x3, g.ids[1]);
-                ggml_tensor * gate = ggml_mul_mat_id(ctx, ec->gate(il), x3, g.ids[0]);
-                ggml_tensor * act  = ggml_swiglu_split(ctx, gate, up);
-                ggml_tensor * ex   = ggml_mul_mat_id(ctx, ec->down(il), act, g.ids[2]);   // [n_embd, nr, 1]
-                ggml_tensor * et   = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, ex, n_embd, nr)));
-                ggml_tensor * moe  = ggml_mul_mat(ctx, et, g.w);                          // [n_embd, 1]
+            if (moe) {
                 h_new = h_new ? ggml_add(ctx, ggml_reshape_1d(ctx, moe, n_embd), h_new)
                               : ggml_reshape_1d(ctx, moe, n_embd);
             }
@@ -5358,78 +5305,18 @@ const std::vector<float> & Runtime::Impl::decode_cached(int32_t token, const flo
             }
             t0 = hclk::now();
 
-            // ---- split the selection by residency ----
-            ExpertCache * ec = ec_of(il);
-            const int32_t * rg = ec->slot_of_row(ExpertCache::GATE, il);
-            const int32_t * ru = ec->slot_of_row(ExpertCache::UP,   il);
-            const int32_t * rd = ec->slot_of_row(ExpertCache::DOWN, il);
-            cids.clear(); cw.clear(); gsg.clear(); gsu.clear(); gsd.clear(); gw.clear();
-            for (int k = 0; k < n_used; ++k) {
-                const int e = pin_sel[k];
-                if (ec->resident(ExpertCache::GATE, il, e) && ec->resident(ExpertCache::UP, il, e) &&
-                    ec->resident(ExpertCache::DOWN, il, e)) {
-                    gsg.push_back(rg[e]); gsu.push_back(ru[e]); gsd.push_back(rd[e]);
-                    gw.push_back(pin_w[k]);
-                    ec->touch(ExpertCache::GATE, il, e);
-                    ec->touch(ExpertCache::UP,   il, e);
-                    ec->touch(ExpertCache::DOWN, il, e);
-                } else {
-                    cids.push_back(e); cw.push_back(pin_w[k]);
-                }
-            }
-            cm_gpu += gsg.size();
-            cm_cpu += cids.size();
-            cm_split_ms += ms_since(t0);
-            t0 = hclk::now();
-
-            // ---- seg B on the GPU, async ----
-            const int nr = (int) gsg.size();
-            const bool do_B = has_B(il, nr);
-            HyGraph   tmp;
-            HyGraph * gb = &tmp;
-            if (!do_B) {
-                // hc, no resident and no shared expert: the residual stays as is
-            } else if (can_cache) {
-                HyGraph & g = hy_b[(size_t) il * (n_used + 1) + nr];
-                if (!g.gf) {
-                    g.ctx = new_ctx_n(HY_CACHED);
-                    g.gf  = ggml_new_graph_custom(g.ctx, HY_CACHED, false);
-                    build_B(g.ctx, g.gf, il, nr, g);
-                    g.galloc = ggml_gallocr_new(gpu_buft);
-                    if (!ggml_gallocr_alloc_graph(g.galloc, g.gf))
-                        throw std::runtime_error("decode_cached: cpu-miss seg B alloc failed");
-                }
-                gb = &g;
-            } else {
-                tctx = new_ctx_n(HY_GRAPH);
-                tmp.gf = ggml_new_graph_custom(tctx, HY_GRAPH, false);
-                build_B(tctx, tmp.gf, il, nr, tmp);
-                run(tctx, tmp.gf, 0);
-            }
-            if (do_B && nr > 0) {
-                std::copy(gsg.begin(), gsg.end(), pin_ids);
-                std::copy(gsu.begin(), gsu.end(), pin_ids + n_used);
-                std::copy(gsd.begin(), gsd.end(), pin_ids + 2 * n_used);
-                std::copy(gw.begin(),  gw.end(),  pin_gw);
-                ggml_backend_tensor_set_async(be, gb->ids[0], pin_ids,              0, (size_t) nr * sizeof(int32_t));
-                ggml_backend_tensor_set_async(be, gb->ids[1], pin_ids + n_used,     0, (size_t) nr * sizeof(int32_t));
-                ggml_backend_tensor_set_async(be, gb->ids[2], pin_ids + 2 * n_used, 0, (size_t) nr * sizeof(int32_t));
-                ggml_backend_tensor_set_async(be, gb->w,      pin_gw,               0, (size_t) nr * sizeof(float));
-            }
-            if (do_B && ggml_backend_graph_compute_async(be, gb->gf) != GGML_STATUS_SUCCESS)
-                throw std::runtime_error("decode_cached: cpu-miss seg B failed");
-            cm_b_ms += ms_since(t0);
-
-            // ---- the CPU's share, while the GPU works ----
-            auto tc = hclk::now();
-            if (!cids.empty()) cpu_experts(il, pin_x, cids, cw, corr);
+            // ---- the resident experts on the GPU (queued), the rest on the CPU meanwhile ----
+            const auto st0 = hx->stats();
+            const bool cpu_any = hx->run(il, 1, pin_sel, pin_w, carry_ffn(il), pin_x, p_h, corr.data(), 0, &tail_B);
+            const auto & st1 = hx->stats();
+            cm_gpu    += st1.gpu_pairs - st0.gpu_pairs;
+            cm_cpu    += st1.cpu_pairs - st0.cpu_pairs;
+            cm_cpu_ms += st1.cpu_ms - st0.cpu_ms;
+            cm_b_ms   += ms_since(t0) - (st1.cpu_ms - st0.cpu_ms);
             auto tw = hclk::now();
             ggml_backend_synchronize(be);
-            cm_cpu_ms  += std::chrono::duration<double, std::milli>(tw - tc).count();
             cm_wait_ms += ms_since(tw);
-            if (tctx) { ggml_free(tctx); tctx = nullptr; }
-            upload_corr(!cids.empty());
-            for (int e : cids) refill_cand.push_back(il * (int) hp.n_expert + e);
+            upload_corr(cpu_any);
         }
 
         // the last layer's CPU sum has no seg A after it to fold into
@@ -5456,20 +5343,7 @@ const std::vector<float> & Runtime::Impl::decode_cached(int32_t token, const flo
         // cache, a few per token, most often missed first. Without it the
         // cache holds whatever the prompt's prefill left behind, which is not
         // what the generation goes on to use.
-        if (cm_refill > 0 && !refill_cand.empty()) {
-            for (int key : refill_cand) cm_miss_count[key]++;
-            std::sort(refill_cand.begin(), refill_cand.end(), [&](int a, int b) {
-                return cm_miss_count[a] > cm_miss_count[b];
-            });
-            int budget = cm_refill;
-            for (size_t i = 0; i < refill_cand.size() && budget > 0; ++i) {
-                const int key = refill_cand[i];
-                if (i > 0 && key == refill_cand[i - 1]) continue;
-                const int l = key / (int) hp.n_expert, e = key % (int) hp.n_expert;
-                ec_of(l)->ensure_resident(l, e);
-                --budget;
-            }
-        }
+        hx->refill(cm_refill);
     } else {
     do_segA(0);
     for (int il = 0; il < N; ++il) {

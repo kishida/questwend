@@ -54,6 +54,7 @@ add_library(questwend_core STATIC
     core/inkling.cpp
     core/nemochonk.cpp
     core/expert_cache.cpp
+    core/hybrid_experts.cpp
     core/ngram_table.cpp
     core/sampler.cpp
     core/chat.cpp

@@ -94,16 +94,7 @@ bool Model::is_offloaded_expert(const std::string & name) const {
     int blk = -1;
     if (std::sscanf(name.c_str(), "blk.%d.", &blk) != 1) return true;
     if (blk >= (int) hp_.n_main()) return !keep_nextn_resident_;
-    return blk < resident_exp_from_;
-}
-
-size_t Model::expert_bytes(int il) const {
-    char pfx[32];
-    snprintf(pfx, sizeof(pfx), "blk.%d.", il);
-    size_t n = 0;
-    for (auto & kv : tensors_)
-        if (kv.first.rfind(pfx, 0) == 0 && is_expert_tensor(kv.first)) n += ggml_nbytes(kv.second);
-    return n;
+    return true;
 }
 
 size_t Model::offloaded_expert_bytes() const {
