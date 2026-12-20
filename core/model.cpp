@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -91,10 +92,18 @@ bool Model::is_offloaded_expert(const std::string & name) const {
     // The trailing MTP (nextn) block (block index >= n_main) is kept VRAM-resident
     // only when MTP is in use; otherwise it is offloaded like the main stack.
     int blk = -1;
-    if (keep_nextn_resident_ &&
-        std::sscanf(name.c_str(), "blk.%d.", &blk) == 1 && blk >= (int) hp_.n_main())
-        return false;
-    return true;
+    if (std::sscanf(name.c_str(), "blk.%d.", &blk) != 1) return true;
+    if (blk >= (int) hp_.n_main()) return !keep_nextn_resident_;
+    return blk < resident_exp_from_;
+}
+
+size_t Model::expert_bytes(int il) const {
+    char pfx[32];
+    snprintf(pfx, sizeof(pfx), "blk.%d.", il);
+    size_t n = 0;
+    for (auto & kv : tensors_)
+        if (kv.first.rfind(pfx, 0) == 0 && is_expert_tensor(kv.first)) n += ggml_nbytes(kv.second);
+    return n;
 }
 
 size_t Model::offloaded_expert_bytes() const {
@@ -623,6 +632,29 @@ static std::vector<std::string> discover_shards(const std::string & path) {
     return { path };
 }
 
+// An MTP sidecar beside the model: unsloth puts "mtp-<name>.gguf" in the
+// repo's top folder and the quant's shards in a subfolder, so look in the
+// model's folder and its parent. Empty when there is none.
+static std::string find_mtp_sidecar(const std::string & model_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir = fs::path(model_path).parent_path();
+    for (const fs::path & d : { dir, dir.parent_path() }) {
+        if (d.empty()) continue;
+        for (const auto & e : fs::directory_iterator(d, ec)) {
+            const std::string n = e.path().filename().string();
+            if (e.is_regular_file(ec) && n.rfind("mtp-", 0) == 0 && n.size() > 5 && n.substr(n.size() - 5) == ".gguf")
+                return e.path().string();
+        }
+    }
+    return "";
+}
+
+static uint32_t gguf_nextn_layers(gguf_context * g) {
+    const std::string arch = gguf_str(g, "general.architecture", "");
+    return gguf_u32(g, arch + ".nextn_predict_layers", 0);
+}
+
 // ggml log filter: the default callback prints every level. ggml's DEBUG/INFO
 // output is internal chatter (Metal device/init/free banners, a DEBUG line per
 // buffer allocation, ...) that drowns questwend's own status lines, so drop both
@@ -642,7 +674,7 @@ static void questwend_ggml_log(ggml_log_level level, const char * text, void * /
     fputs(text, stderr);
 }
 
-std::unique_ptr<Model> Model::load(const std::string & path) {
+std::unique_ptr<Model> Model::load(const std::string & path, const std::string & mtp_path) {
     ggml_log_set(questwend_ggml_log, nullptr);
 
     auto m = std::unique_ptr<Model>(new Model());
@@ -668,6 +700,39 @@ std::unique_ptr<Model> Model::load(const std::string & path) {
         for (ggml_tensor * t = ggml_get_first_tensor(sm); t; t = ggml_get_next_tensor(sm, t))
             ++total_tensors;
         tmp.push_back({ sg, sm, sp, gguf_get_data_offset(sg) });
+    }
+
+    // MTP sidecar: same architecture, one more block (the nextn one) and only
+    // that block's tensors are new. Its KV has the per-layer arrays for every
+    // block including the nextn one, so the hyperparameters are read from it.
+    gguf_context * side_g = nullptr;
+    ggml_context * side_m = nullptr;
+    std::string side_path = mtp_path;
+    if (side_path == "auto")
+        side_path = gguf_nextn_layers(tmp[0].g) > 0 ? "" : find_mtp_sidecar(path);
+    if (!side_path.empty()) {
+        gguf_init_params params{};
+        params.no_alloc = true;
+        params.ctx      = &side_m;
+        side_g = gguf_init_from_file(side_path.c_str(), params);
+        auto fail = [&](const std::string & why) {
+            if (side_g) gguf_free(side_g);
+            if (side_m) ggml_free(side_m);
+            for (auto & x : tmp) { gguf_free(x.g); ggml_free(x.meta); }
+            throw std::runtime_error("MTP model " + side_path + ": " + why);
+        };
+        if (!side_g) fail("failed to open GGUF");
+        const std::string arch  = gguf_str(tmp[0].g, "general.architecture", "");
+        const std::string sarch = gguf_str(side_g, "general.architecture", "");
+        if (sarch != arch) fail("architecture " + sarch + ", the model is " + arch);
+        const uint32_t nl = gguf_u32(tmp[0].g, arch + ".block_count", 0);
+        const uint32_t nn = gguf_nextn_layers(side_g);
+        if (nn == 0 || gguf_u32(side_g, arch + ".block_count", 0) != nl + nn - gguf_nextn_layers(tmp[0].g))
+            fail("not an MTP head for this model (block counts do not line up)");
+        if (gguf_u32(side_g, arch + ".embedding_length", 0) != gguf_u32(tmp[0].g, arch + ".embedding_length", 0))
+            fail("embedding length differs from the model's");
+        for (ggml_tensor * t = ggml_get_first_tensor(side_m); t; t = ggml_get_next_tensor(side_m, t))
+            ++total_tensors;
     }
 
     // Build one unified metadata context holding every tensor, with a per-tensor
@@ -723,6 +788,24 @@ std::unique_ptr<Model> Model::load(const std::string & path) {
         }
     }
 
+    // The sidecar's tensors the model lacks: the nextn block. Its copies of the
+    // embedding and output matrices stay unused, the model's own serve.
+    if (side_g) {
+        const size_t side_off = gguf_get_data_offset(side_g);
+        int n_new = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(side_m); t; t = ggml_get_next_tensor(side_m, t)) {
+            const char * nm = ggml_get_name(t);
+            if (m->tensors_.count(nm)) continue;
+            ggml_tensor * ut = ggml_new_tensor(m->meta_, t->type, ggml_n_dims(t), t->ne);
+            ggml_set_name(ut, nm);
+            m->tensors_[nm] = ut;
+            m->src_[nm] = { side_path, side_off + gguf_get_tensor_offset(side_g, gguf_find_tensor(side_g, nm)) };
+            ++n_new;
+        }
+        fprintf(stderr, "gguf: MTP head from %s (%d tensors)\n", side_path.c_str(), n_new);
+        ggml_free(side_m);
+    }
+
     // Keep the first shard's gguf for KV metadata; free the rest.
     m->gguf_ = tmp[0].g;
     for (size_t i = 0; i < tmp.size(); ++i) {
@@ -732,7 +815,19 @@ std::unique_ptr<Model> Model::load(const std::string & path) {
     if (shards.size() > 1)
         fprintf(stderr, "gguf: %zu shards, %zu tensors total\n", shards.size(), total_tensors);
 
-    m->load_hparams();
+    if (side_g) {
+        // hyperparameters from the sidecar (it counts the nextn block), the
+        // rest -- name, quant type, vocab -- from the model itself
+        gguf_context * main_g = m->gguf_;
+        m->gguf_ = side_g;
+        m->load_hparams();
+        m->gguf_ = main_g;
+        gguf_free(side_g);
+        m->hp_.general_name = gguf_str(main_g, "general.name", "");
+        m->hp_.file_type    = gguf_u32(main_g, "general.file_type", 0);
+    } else {
+        m->load_hparams();
+    }
     m->split_merged_rows();
     m->load_vocab();
     return m;

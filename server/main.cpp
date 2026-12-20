@@ -893,7 +893,7 @@ int main(int argc, char ** argv) {
     std::unique_ptr<VisionEncoder> venc;
     std::mutex vis_mtx;   // the encoder graph is single-threaded
     try {
-        model = Model::load(model_path);
+        model = Model::load(model_path, opt.mtp_path.empty() ? (opt.use_mtp ? "auto" : "") : opt.mtp_path);
         tok   = std::make_unique<Tokenizer>(model->vocab());
 
         // Context length defaults to what the model was trained for. The KV

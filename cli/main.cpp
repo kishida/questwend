@@ -188,7 +188,7 @@ int main(int argc, char ** argv) {
     if (model_path.empty()) { usage(argv[0]); return 1; }
 
     try {
-        auto model = Model::load(model_path);
+        auto model = Model::load(model_path, opt.mtp_path.empty() ? (opt.use_mtp ? "auto" : "") : opt.mtp_path);
         if (info_only) {
             printf("=== model ===\n%s\n%s", model->summary().c_str(), model->debug_dump().c_str());
             return 0;

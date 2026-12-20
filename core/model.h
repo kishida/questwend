@@ -298,7 +298,11 @@ public:
     ~Model();
 
     // Load a GGUF model. Throws std::runtime_error on failure.
-    static std::unique_ptr<Model> load(const std::string & path);
+    // mtp_path: a separate GGUF holding the MTP (nextn) block, as unsloth ships
+    // it next to the model ("mtp-<name>.gguf"); its blk.<n>.* tensors join the
+    // model's. "auto" looks for one beside the model when the model has no
+    // nextn block of its own; "" attaches nothing.
+    static std::unique_ptr<Model> load(const std::string & path, const std::string & mtp_path = "");
 
     const HParams & hparams() const { return hp_; }
     const Vocab   & vocab()   const { return vocab_; }
@@ -389,6 +393,11 @@ public:
 
     // Keep the MTP (nextn) block's experts VRAM-resident (set before load_weights_*).
     void set_keep_nextn_resident(bool v) { keep_nextn_resident_ = v; }
+    // Keep the routed experts of trunk blocks >= il VRAM-resident too, the
+    // partial offload llama.cpp's --n-cpu-moe makes (set before load_weights_*).
+    void set_resident_experts_from(int il) { resident_exp_from_ = il; }
+    // Bytes of block il's routed experts.
+    size_t expert_bytes(int il) const;
 
     // Use Q8_0 instead of F16 for the get_rows embedding fallback (saves ~45% VRAM
     // vs F16, but introduces additional quantization error). Set before load_weights_*.
@@ -406,6 +415,7 @@ private:
     HParams hp_;
     Vocab   vocab_;
     bool    keep_nextn_resident_ = false;  // keep MTP nextn experts in VRAM (set by Runtime)
+    int     resident_exp_from_ = 1 << 30;   // trunk blocks from here keep their experts in VRAM
     bool    embd_q8_             = false;  // use Q8_0 (vs F16) for get_rows embedding fallback
 
     std::string    path_;
