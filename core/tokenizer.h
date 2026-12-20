@@ -18,7 +18,7 @@ public:
     // subtly different ids for digits, CJK and punctuation runs.
     // LLAMA3 is the qwen2 split with digits grouped in threes (\p{N}{1,3});
     // llama.cpp uses it for lfm2, together with ignore_merges.
-    enum class Pre { QWEN, DEEPSEEK3, LLAMA3, GPT4O };
+    enum class Pre { QWEN, DEEPSEEK3, LLAMA3, GPT4O, TEKKEN, TEKKEN_NUM3 };
 
     explicit Tokenizer(const Vocab & vocab);
 
@@ -42,6 +42,7 @@ public:
     // Qwen4's chat template: a "Reasoning effort is set to X." system turn
     // first, <think></think> without newlines, a "tool" role (see build_qwen4_prompt)
     bool    qwen4_chat() const { return qwen4_chat_; }
+    bool    mistral_chat() const { return pre_ == Pre::TEKKEN || pre_ == Pre::TEKKEN_NUM3; }
 
 private:
     bool    qwen4_chat_ = false;

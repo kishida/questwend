@@ -415,8 +415,165 @@ ChatPrompt build_inkling_prompt(const Tokenizer & tok,
     return out;
 }
 
+// Mistral (tekken vocabulary, e.g. NemoChonk) chat template:
+//   <s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT]
+//   [AVAILABLE_TOOLS][{tool}, {tool}][/AVAILABLE_TOOLS]      before the first user turn
+//   [MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]
+//   [INST]U[/INST][THINK]R[/THINK]C[TOOL_CALLS]name[ARGS]{json}</s>
+//   [TOOL_RESULTS]T[/TOOL_RESULTS]
+// Messages of one role in a row share one [INST] (joined by a blank line), as
+// in the template. There is no generation prompt: the reply follows [/INST],
+// and the model opens [THINK] itself. Effort is low, high or max -- there is
+// no "off", so a request without reasoning gets low.
+ChatPrompt build_mistral_prompt(const Tokenizer & tok,
+                                const std::vector<ChatMessage> & messages,
+                                const ChatPromptOptions & opts) {
+    ChatPrompt out;
+    // Markers are control tokens; everything between them is plain text, so a
+    // message that spells "[INST]" stays text. Control tokens split the text
+    // anyway, so encoding the pieces apart gives the same ids.
+    auto mark = [&](const char * name) {
+        const int32_t id = tok.token_to_id(name);
+        if (id < 0) throw std::runtime_error(std::string("chat: Mistral vocabulary lacks ") + name);
+        out.ids.push_back(id);
+    };
+    auto text = [&](const std::string & s) {
+        if (s.empty()) return;
+        const auto v = tok.encode(s, false, false);
+        out.ids.insert(out.ids.end(), v.begin(), v.end());
+    };
+    auto json_str = [](const std::string & s) {
+        std::string o = "\"";
+        for (unsigned char c : s) {
+            switch (c) {
+                case '"':  o += "\\\""; break;
+                case '\\': o += "\\\\"; break;
+                case '\n': o += "\\n";  break;
+                case '\r': o += "\\r";  break;
+                case '\t': o += "\\t";  break;
+                default:
+                    if (c < 0x20) { char e[8]; snprintf(e, sizeof(e), "\\u%04x", c); o += e; }
+                    else o += (char) c;
+            }
+        }
+        return o + "\"";
+    };
+    auto args_json = [&](const ToolCall & c) {
+        std::string o = "{";
+        for (size_t i = 0; i < c.arguments.size(); ++i) {
+            if (i) o += ", ";
+            const std::string & v = c.arguments[i].second;
+            // values are raw text for strings and JSON otherwise; a value that
+            // does not start like JSON is a string
+            const bool is_json = !v.empty() && (v[0] == '{' || v[0] == '[' || v[0] == '-' || isdigit((unsigned char) v[0]) ||
+                                  v == "true" || v == "false" || v == "null");
+            o += json_str(c.arguments[i].first) + ": " + (is_json ? v : json_str(v));
+        }
+        return o + "}";
+    };
+
+    std::string effort = opts.effort;
+    if (effort == "xhigh") effort = "max";
+    if (effort.empty() || effort == "off") effort = opts.reasoning && effort != "off" ? "high" : "low";
+    if (effort != "low" && effort != "high" && effort != "max")
+        throw std::runtime_error("chat: reasoning effort must be low, high or max");
+
+    if (tok.chat_wants_bos() && tok.bos() >= 0) out.ids.push_back(tok.bos());
+    bool first_user = true;
+    bool had_text = false;   // the template's ns.text
+    std::vector<const ToolCall *> calls;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const ChatMessage & m = messages[i];
+        const bool first = i == 0 || messages[i - 1].role != m.role;
+        const bool last  = i + 1 == messages.size() || messages[i + 1].role != m.role;
+        if (first || m.role == "system") had_text = false;
+        // the template's content(): a blank line between the texts of
+        // consecutive messages of one role; an image is its embeddings (a run
+        // of [IMG] placeholders the caller overrides) and then [IMG_END]
+        auto body = [&]() {
+            std::string sep = had_text ? "\n\n" : "";
+            if (m.parts.empty()) {
+                if (!m.content.empty()) { text(sep + m.content); had_text = true; }
+                return;
+            }
+            for (const auto & p : m.parts) {
+                if (p.kind == ContentPart::Kind::Text) {
+                    if (p.text.empty()) continue;
+                    text(sep + p.text);
+                    sep = "";
+                    had_text = true;
+                    continue;
+                }
+                if (m.role != "user" && m.role != "tool")
+                    throw std::runtime_error("chat: image content is only supported for user and tool messages");
+                const int i = p.image_index;
+                if (i < 0 || i >= (int) opts.image_tokens.size())
+                    throw std::runtime_error("chat: the token count of every image is needed");
+                const int n = opts.image_tokens[(size_t) i];
+                out.image_spans.push_back({ (int) out.ids.size(), n, i });
+                out.ids.insert(out.ids.end(), (size_t) n, tok.token_to_id("[IMG]"));
+                mark("[IMG_END]");
+                sep = "";
+                had_text = false;
+            }
+        };
+        if (m.role == "system") {
+            mark("[SYSTEM_PROMPT]"); body(); mark("[/SYSTEM_PROMPT]");
+        } else if (m.role == "user") {
+            if (first_user) {
+                first_user = false;
+                if (!opts.tools_json.empty()) {
+                    std::string list = "[";
+                    for (size_t t = 0; t < opts.tools_json.size(); ++t)
+                        list += (t ? ", " : "") + opts.tools_json[t];
+                    mark("[AVAILABLE_TOOLS]"); text(list + "]"); mark("[/AVAILABLE_TOOLS]");
+                }
+                mark("[MODEL_SETTINGS]");
+                text("{\"reasoning_effort\": \"" + effort + "\"}");
+                mark("[/MODEL_SETTINGS]");
+            }
+            if (first) mark("[INST]");
+            body();
+            if (last) mark("[/INST]");
+        } else if (m.role == "assistant") {
+            std::string content = m.parts.empty() ? m.content : flat_text(m), reasoning = m.reasoning_content;
+            const size_t c = content.find("</think>");
+            if (reasoning.empty() && content.compare(0, 7, "<think>") == 0 && c != std::string::npos) {
+                reasoning = content.substr(7, c - 7);
+                content   = content.substr(c + 8);
+            }
+            if (!reasoning.empty()) { mark("[THINK]"); text(reasoning); mark("[/THINK]"); had_text = false; }
+            if (!content.empty()) { text((had_text ? "\n\n" : "") + content); had_text = true; }
+            if (first) calls.clear();
+            for (const auto & tc : m.tool_calls) calls.push_back(&tc);
+            if (last) {
+                for (const ToolCall * tc : calls) {
+                    mark("[TOOL_CALLS]"); text(tc->name); mark("[ARGS]");
+                    text(tc->json_body.empty() ? args_json(*tc) : tc->json_body);
+                }
+                out.ids.push_back(tok.eos());
+            }
+        } else if (m.role == "tool") {
+            // tool results take fresh content state each (namespace(text=false))
+            had_text = false;
+            mark("[TOOL_RESULTS]"); body(); mark("[/TOOL_RESULTS]");
+            if (last) calls.clear();
+        } else {
+            throw std::runtime_error("chat: unsupported role " + m.role);
+        }
+    }
+    if (opts.add_generation_prompt) out.gen_prompt_begin = (int) out.ids.size();
+    return out;
+}
+
 ChatFormat chat_format(const Tokenizer & tok) {
     ChatFormat f;
+    if (tok.mistral_chat()) {
+        f.mistral    = true;
+        f.tool_open  = "[TOOL_CALLS]";
+        f.tool_close = "";
+        return f;
+    }
     if (tok.token_to_id("<|message_model|>") >= 0 && tok.token_to_id("<|content_thinking|>") >= 0) {
         f.inkling = true;
         return f;
@@ -474,6 +631,7 @@ ChatPrompt build_qwen_prompt(const Tokenizer & tok,
                              const ChatPromptOptions & opts) {
     if (chat_format(tok).lfm2) return build_lfm2_prompt(tok, messages, opts);
     if (chat_format(tok).inkling) return build_inkling_prompt(tok, messages, opts);
+    if (chat_format(tok).mistral) return build_mistral_prompt(tok, messages, opts);
     if (tok.qwen4_chat()) return build_qwen4_prompt(tok, messages, opts);
 
     const int32_t im_start    = tok.token_to_id("<|im_start|>");

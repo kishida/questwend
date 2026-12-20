@@ -40,6 +40,28 @@ enum class Arch {
     INKLING2,     // Thinking Machines Inkling 2: depth-attention residuals, relative bias,
                   // short convs on K/V/outputs, looped core (see core/inkling.cpp).
                   // Both of its GGUF dialects: "inkling2" and "inkling2_loop".
+    NEMOCHONK,    // Mistral NemoChonk (Mistral 5): Gated DeltaProduct + NoPE MQA with a
+                  // DSA indexer, latent MoE, static hyper-connections (core/nemochonk.cpp)
+};
+
+// NemoChonk hyper-parameters (arch "nemochonk"). Every layer has a mixer -- a
+// Gated DeltaProduct (GDP) recurrence or NoPE multi-query attention with a
+// lightning indexer -- and then either a latent MoE, a dense relu^2 FFN, or no
+// FFN at all. The residual is three static hyper-connection streams.
+struct NemoParams {
+    uint32_t n_stream      = 0;   // hyper_connection.count (3)
+    uint32_t n_householder = 3;   // GDP updates per token (fixed in llama.cpp)
+    float    relu_clamp    = 16.0f;  // relu(c*tanh(x/c))^2 (fixed in llama.cpp)
+    float    norm_eps      = 1e-6f;  // attention.layer_norm_epsilon (indexer LayerNorms)
+    float    decay_min     = 0.0f;   // ssm.decay_min; < 0 clamps the GDP decay
+    bool     bias_on_logits = false; // router_bias_space == "logit"
+    uint32_t moe_latent    = 0;   // moe_latent_size
+    uint32_t idx_n_head    = 0, idx_head_dim = 0, idx_top_k = 0;
+    std::vector<uint32_t> n_ff;      // dense FFN width per layer (0: none)
+    std::vector<uint32_t> n_ff_exp;  // expert width per layer (0: not MoE)
+    bool is_attn(uint32_t il, const std::vector<uint32_t> & n_head_kv) const {
+        return il < n_head_kv.size() && n_head_kv[il] > 0;
+    }
 };
 
 // Inkling 2 hyper-parameters. Kept apart from HParams' shared fields because
@@ -203,6 +225,7 @@ struct HParams {
     }
 
     InklingParams ink;   // arch == INKLING2 only; n_layer is then the PHYSICAL count
+    NemoParams    nemo;  // arch == NEMOCHONK only
 
     // GGUF metadata (display / identification)
     std::string  general_name;  // general.name
@@ -275,7 +298,11 @@ public:
     ~Model();
 
     // Load a GGUF model. Throws std::runtime_error on failure.
-    static std::unique_ptr<Model> load(const std::string & path);
+    // mtp_path: a separate GGUF holding the MTP (nextn) block, as unsloth ships
+    // it next to the model ("mtp-<name>.gguf"); its blk.<n>.* tensors join the
+    // model's. "auto" looks for one beside the model when the model has no
+    // nextn block of its own; "" attaches nothing.
+    static std::unique_ptr<Model> load(const std::string & path, const std::string & mtp_path = "");
 
     const HParams & hparams() const { return hp_; }
     const Vocab   & vocab()   const { return vocab_; }
@@ -410,6 +437,7 @@ private:
     void load_qwen4exp_hparams(const std::string & arch);
     void split_merged_rows();
     void load_inkling2_hparams(const std::string & arch);
+    void load_nemochonk_hparams(const std::string & arch);
     void load_vocab();
 
     // Read nb bytes of tensor `name` from its (possibly sharded) source file into

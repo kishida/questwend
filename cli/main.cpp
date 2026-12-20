@@ -1,3 +1,5 @@
+#include <fstream>
+#include <iterator>
 #include "model.h"
 #include "tokenizer.h"
 #include "runtime.h"
@@ -78,6 +80,7 @@ static void usage(const char * prog) {
     printf("usage: %s -m <model.gguf> [options]\n", prog);
     printf("prompt and sampling:\n");
     printf("  -p <text>           prompt (one-shot)\n");
+    printf("  -f <file>           prompt from a file (one-shot)\n");
     printf("  -i                  interactive chat\n");
     printf("  --chat              wrap the -p prompt in ChatML\n");
     printf("  --image <path>      attach an image to the prompt (needs a VL model + mmproj)\n");
@@ -113,6 +116,12 @@ int main(int argc, char ** argv) {
         std::string a = argv[i];
         auto next = [&](){ return std::string(argv[++i]); };
         if      (a == "-p" && i + 1 < argc) prompt = next();
+        else if (a == "-f" && i + 1 < argc) {
+            const std::string path = next();
+            std::ifstream f(path, std::ios::binary);
+            if (!f) { fprintf(stderr, "error: cannot read %s\n", path.c_str()); return 1; }
+            prompt.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
         else if (a == "-i")                 interactive = true;
         else if (a == "--chat")             chat = true;
         else if (a == "-n" && i + 1 < argc) max_tokens = std::stoi(next());
@@ -188,7 +197,7 @@ int main(int argc, char ** argv) {
     if (model_path.empty()) { usage(argv[0]); return 1; }
 
     try {
-        auto model = Model::load(model_path);
+        auto model = Model::load(model_path, opt.mtp_path.empty() ? (opt.use_mtp ? "auto" : "") : opt.mtp_path);
         if (info_only) {
             printf("=== model ===\n%s\n%s", model->summary().c_str(), model->debug_dump().c_str());
             return 0;

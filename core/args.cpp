@@ -30,6 +30,7 @@ ArgResult parse_common_arg(int argc, char ** argv, int & i, CommonOptions & o) {
     else if (a == "--ngram"   && has_val) o.ngram_mode = next();
     else if (a == "--ngram-cache" && has_val) o.ngram_cache_mb = (size_t) std::stoul(next());
     else if (a == "--mtp")                o.use_mtp = true;
+    else if (a == "--mtp-model" && has_val) { o.mtp_path = next(); o.use_mtp = true; }
     else if (a == "--draft"   && has_val) o.n_draft = std::stoi(next());
     else if (a == "--loops"   && has_val) {
         const std::string v = next();
@@ -178,7 +179,9 @@ void print_common_help(FILE * out) {
         "  --reasoning <on|off>  thinking mode (default on)\n"
         "  --repeat-penalty <f>  repetition penalty over the recent tokens (default 1 = off)\n"
         "  --mmproj <gguf>     vision tower for image input (default: mmproj-*.gguf next to the model)\n"
-        "  --mtp               MTP self-speculative decode (models with a nextn block)\n"
+        "  --mtp               MTP self-speculative decode (models with a nextn block, or an\n"
+        "                      mtp-*.gguf beside the model or in its parent folder)\n"
+        "  --mtp-model <gguf>  MTP head shipped as its own file (implies --mtp)\n"
         "  --draft <N>         MTP draft length (default 1)\n"
         "  --loops <N>         experiment: passes over a looped model's core layers (inkling2;\n"
         "                      default: the model's own, 1 = no looping; DSpark needs the default)\n"

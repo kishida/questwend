@@ -63,7 +63,7 @@ public:
 
     // Whether this cache holds `layer`'s expert pools.
     bool serves(int layer) const {
-        return layer >= 0 && layer < n_layer_ && layer_pool_[GATE][(size_t) layer] >= 0;
+        return layer >= 0 && layer < n_layer_ && layer_pool_[UP][(size_t) layer] >= 0;
     }
 
     // Make `layer`'s selected experts resident for all three roles, copying
@@ -78,6 +78,7 @@ public:
     ggml_tensor * down(int layer) const { return tensor(DOWN, layer); }
 
     int n_expert() const { return n_expert_; }
+    bool has_gate() const { return has_gate_; }   // false: up/down experts (no GATE pool)
     int min_slots() const;   // smallest pool capacity (bounds a safe prefill batch)
     // Fraction of all routed-expert bytes the VRAM pools can hold (0..1).
     double resident_fraction() const { return frac_; }
@@ -209,6 +210,9 @@ private:
     std::vector<Pool> pools_;
     // pool index for each (role, layer)
     std::vector<int>  layer_pool_[N_ROLE];
+    std::vector<int>  roles_;              // the roles with pools: GATE,UP,DOWN or UP,DOWN
+    bool              has_gate_ = true;
+    Role present(Role r) const { return r == GATE && !has_gate_ ? UP : r; }
 
     uint64_t clock_ = 0;
     std::vector<uint8_t> stage_;   // host staging buffer for fetch (pageable fallback)

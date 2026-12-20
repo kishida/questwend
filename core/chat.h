@@ -39,7 +39,8 @@ struct ToolCall {
     // how lfm2 writes a call. Parallel to `arguments`; empty = not supplied.
     std::vector<std::string> arg_literals;
     // The whole call as compact JSON, {"name":...,"args":{...}}, which is how
-    // inkling2 writes one. Empty = not supplied.
+    // inkling2 writes one; for Mistral, the arguments JSON as the template
+    // writes it. Empty = not supplied.
     std::string json_body;
 };
 
@@ -84,6 +85,7 @@ struct ChatPrompt {
 struct ChatFormat {
     bool        lfm2       = false;          // lfm2 template (see build_lfm2_prompt)
     bool        inkling    = false;          // Inkling 2 template (see build_inkling_prompt)
+    bool        mistral    = false;          // Mistral tekken template (see build_mistral_prompt)
     std::string tool_open  = "<tool_call>";  // start of a tool-call block
     std::string tool_close = "</tool_call>";
 };

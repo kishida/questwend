@@ -1,1 +1,4 @@
-Vendored from https://github.com/ggml-org/llama.cpp ggml/ at commit 7e960f40fb0bd2eede76406f807d6bc3f7aa339c
+Vendored from https://github.com/ggml-org/llama.cpp ggml/ at commit e922afc6e (upstream, 2026-12-18), no local patches.
+Upstream has taken in most of unsloth's inkperf CUDA fusions since the last vendor
+(Inkling 2 short conv / depth mix / loop controller / L2 clip / situ #33060, rel bias #33726,
+flat concat #33389), so the inkperf-* branches are no longer merged on top.

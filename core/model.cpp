@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -47,6 +48,7 @@ const char * arch_name(Arch a) {
         case Arch::LFM2:      return "lfm2";
         case Arch::LFM2MOE:   return "lfm2moe";
         case Arch::INKLING2:  return "inkling2";
+        case Arch::NEMOCHONK: return "nemochonk";
         default:              return "unknown";
     }
 }
@@ -61,6 +63,7 @@ static Arch arch_from_string(const std::string & s) {
     if (s == "lfm2")      return Arch::LFM2;
     if (s == "lfm2moe")   return Arch::LFM2MOE;
     if (s == "inkling2" || s == "inkling2_loop") return Arch::INKLING2;
+    if (s == "nemochonk") return Arch::NEMOCHONK;
     return Arch::UNKNOWN;
 }
 
@@ -89,9 +92,8 @@ bool Model::is_offloaded_expert(const std::string & name) const {
     // The trailing MTP (nextn) block (block index >= n_main) is kept VRAM-resident
     // only when MTP is in use; otherwise it is offloaded like the main stack.
     int blk = -1;
-    if (keep_nextn_resident_ &&
-        std::sscanf(name.c_str(), "blk.%d.", &blk) == 1 && blk >= (int) hp_.n_main())
-        return false;
+    if (std::sscanf(name.c_str(), "blk.%d.", &blk) != 1) return true;
+    if (blk >= (int) hp_.n_main()) return !keep_nextn_resident_;
     return true;
 }
 
@@ -621,6 +623,29 @@ static std::vector<std::string> discover_shards(const std::string & path) {
     return { path };
 }
 
+// An MTP sidecar beside the model: unsloth puts "mtp-<name>.gguf" in the
+// repo's top folder and the quant's shards in a subfolder, so look in the
+// model's folder and its parent. Empty when there is none.
+static std::string find_mtp_sidecar(const std::string & model_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir = fs::path(model_path).parent_path();
+    for (const fs::path & d : { dir, dir.parent_path() }) {
+        if (d.empty()) continue;
+        for (const auto & e : fs::directory_iterator(d, ec)) {
+            const std::string n = e.path().filename().string();
+            if (e.is_regular_file(ec) && n.rfind("mtp-", 0) == 0 && n.size() > 5 && n.substr(n.size() - 5) == ".gguf")
+                return e.path().string();
+        }
+    }
+    return "";
+}
+
+static uint32_t gguf_nextn_layers(gguf_context * g) {
+    const std::string arch = gguf_str(g, "general.architecture", "");
+    return gguf_u32(g, arch + ".nextn_predict_layers", 0);
+}
+
 // ggml log filter: the default callback prints every level. ggml's DEBUG/INFO
 // output is internal chatter (Metal device/init/free banners, a DEBUG line per
 // buffer allocation, ...) that drowns questwend's own status lines, so drop both
@@ -640,7 +665,7 @@ static void questwend_ggml_log(ggml_log_level level, const char * text, void * /
     fputs(text, stderr);
 }
 
-std::unique_ptr<Model> Model::load(const std::string & path) {
+std::unique_ptr<Model> Model::load(const std::string & path, const std::string & mtp_path) {
     ggml_log_set(questwend_ggml_log, nullptr);
 
     auto m = std::unique_ptr<Model>(new Model());
@@ -666,6 +691,39 @@ std::unique_ptr<Model> Model::load(const std::string & path) {
         for (ggml_tensor * t = ggml_get_first_tensor(sm); t; t = ggml_get_next_tensor(sm, t))
             ++total_tensors;
         tmp.push_back({ sg, sm, sp, gguf_get_data_offset(sg) });
+    }
+
+    // MTP sidecar: same architecture, one more block (the nextn one) and only
+    // that block's tensors are new. Its KV has the per-layer arrays for every
+    // block including the nextn one, so the hyperparameters are read from it.
+    gguf_context * side_g = nullptr;
+    ggml_context * side_m = nullptr;
+    std::string side_path = mtp_path;
+    if (side_path == "auto")
+        side_path = gguf_nextn_layers(tmp[0].g) > 0 ? "" : find_mtp_sidecar(path);
+    if (!side_path.empty()) {
+        gguf_init_params params{};
+        params.no_alloc = true;
+        params.ctx      = &side_m;
+        side_g = gguf_init_from_file(side_path.c_str(), params);
+        auto fail = [&](const std::string & why) {
+            if (side_g) gguf_free(side_g);
+            if (side_m) ggml_free(side_m);
+            for (auto & x : tmp) { gguf_free(x.g); ggml_free(x.meta); }
+            throw std::runtime_error("MTP model " + side_path + ": " + why);
+        };
+        if (!side_g) fail("failed to open GGUF");
+        const std::string arch  = gguf_str(tmp[0].g, "general.architecture", "");
+        const std::string sarch = gguf_str(side_g, "general.architecture", "");
+        if (sarch != arch) fail("architecture " + sarch + ", the model is " + arch);
+        const uint32_t nl = gguf_u32(tmp[0].g, arch + ".block_count", 0);
+        const uint32_t nn = gguf_nextn_layers(side_g);
+        if (nn == 0 || gguf_u32(side_g, arch + ".block_count", 0) != nl + nn - gguf_nextn_layers(tmp[0].g))
+            fail("not an MTP head for this model (block counts do not line up)");
+        if (gguf_u32(side_g, arch + ".embedding_length", 0) != gguf_u32(tmp[0].g, arch + ".embedding_length", 0))
+            fail("embedding length differs from the model's");
+        for (ggml_tensor * t = ggml_get_first_tensor(side_m); t; t = ggml_get_next_tensor(side_m, t))
+            ++total_tensors;
     }
 
     // Build one unified metadata context holding every tensor, with a per-tensor
@@ -721,6 +779,24 @@ std::unique_ptr<Model> Model::load(const std::string & path) {
         }
     }
 
+    // The sidecar's tensors the model lacks: the nextn block. Its copies of the
+    // embedding and output matrices stay unused, the model's own serve.
+    if (side_g) {
+        const size_t side_off = gguf_get_data_offset(side_g);
+        int n_new = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(side_m); t; t = ggml_get_next_tensor(side_m, t)) {
+            const char * nm = ggml_get_name(t);
+            if (m->tensors_.count(nm)) continue;
+            ggml_tensor * ut = ggml_new_tensor(m->meta_, t->type, ggml_n_dims(t), t->ne);
+            ggml_set_name(ut, nm);
+            m->tensors_[nm] = ut;
+            m->src_[nm] = { side_path, side_off + gguf_get_tensor_offset(side_g, gguf_find_tensor(side_g, nm)) };
+            ++n_new;
+        }
+        fprintf(stderr, "gguf: MTP head from %s (%d tensors)\n", side_path.c_str(), n_new);
+        ggml_free(side_m);
+    }
+
     // Keep the first shard's gguf for KV metadata; free the rest.
     m->gguf_ = tmp[0].g;
     for (size_t i = 0; i < tmp.size(); ++i) {
@@ -730,7 +806,19 @@ std::unique_ptr<Model> Model::load(const std::string & path) {
     if (shards.size() > 1)
         fprintf(stderr, "gguf: %zu shards, %zu tensors total\n", shards.size(), total_tensors);
 
-    m->load_hparams();
+    if (side_g) {
+        // hyperparameters from the sidecar (it counts the nextn block), the
+        // rest -- name, quant type, vocab -- from the model itself
+        gguf_context * main_g = m->gguf_;
+        m->gguf_ = side_g;
+        m->load_hparams();
+        m->gguf_ = main_g;
+        gguf_free(side_g);
+        m->hp_.general_name = gguf_str(main_g, "general.name", "");
+        m->hp_.file_type    = gguf_u32(main_g, "general.file_type", 0);
+    } else {
+        m->load_hparams();
+    }
     m->split_merged_rows();
     m->load_vocab();
     return m;
@@ -815,6 +903,7 @@ void Model::load_hparams() {
 
     if (hp_.arch == Arch::QWEN4EXP) load_qwen4exp_hparams(arch);
     if (hp_.arch == Arch::INKLING2) load_inkling2_hparams(arch);
+    if (hp_.arch == Arch::NEMOCHONK) load_nemochonk_hparams(arch);
 
     // lfm2 / lfm2moe: a layer with no kv heads is a gated short convolution
     // (in_proj -> B*x -> causal depthwise conv over l_cache taps -> C*() ->
@@ -901,6 +990,54 @@ void Model::load_inkling2_hparams(const std::string & arch) {
 
     hp_.expert_gating_func  = 2;      // sigmoid + selection bias
     hp_.expert_weights_norm = true;
+}
+
+// NemoChonk: the shapes llama.cpp's llama_model_nemochonk accepts, and nothing
+// else -- the converter rejects any other update count or activation, so a file
+// that differs is not one this graph was checked against.
+void Model::load_nemochonk_hparams(const std::string & arch) {
+    auto k = [&](const char * suffix) { return arch + "." + suffix; };
+    NemoParams & np = hp_.nemo;
+    np.n_stream     = gguf_u32(gguf_, k("hyper_connection.count"), 0);
+    np.norm_eps     = gguf_f32(gguf_, k("attention.layer_norm_epsilon"), 1e-6f);
+    np.decay_min    = gguf_f32(gguf_, k("ssm.decay_min"), 0.0f);
+    np.moe_latent   = gguf_u32(gguf_, k("moe_latent_size"), 0);
+    np.idx_n_head   = gguf_u32(gguf_, k("attention.indexer.head_count"), 0);
+    np.idx_head_dim = gguf_u32(gguf_, k("attention.indexer.key_length"), 0);
+    np.idx_top_k    = gguf_u32(gguf_, k("attention.indexer.top_k"), 0);
+    const std::string bias = gguf_str(gguf_, k("router_bias_space"), "");
+    if (bias != "score" && bias != "logit")
+        throw std::runtime_error("nemochonk: unsupported router_bias_space '" + bias + "'");
+    np.bias_on_logits = bias == "logit";
+
+    // per-layer widths: arrays in the file, or one value for every layer
+    auto per_layer = [&](const char * key) {
+        std::vector<uint32_t> v = gguf_u32_array(gguf_, k(key));
+        if (v.empty()) v.assign(hp_.n_layer, gguf_u32(gguf_, k(key), 0));
+        if (v.size() != hp_.n_layer) throw std::runtime_error(std::string("nemochonk: ") + key + " does not match block_count");
+        return v;
+    };
+    np.n_ff     = per_layer("feed_forward_length");
+    np.n_ff_exp = per_layer("expert_feed_forward_length");
+    if (hp_.n_head_kv_l.size() != hp_.n_layer)
+        throw std::runtime_error("nemochonk: expected a per-layer head_count_kv");
+    hp_.n_ff     = *std::max_element(np.n_ff.begin(), np.n_ff.end());
+    hp_.n_ff_exp = *std::max_element(np.n_ff_exp.begin(), np.n_ff_exp.end());
+
+    if (hp_.ssm_d_state != 128 || hp_.ssm_dt_rank != hp_.ssm_n_group || hp_.ssm_n_group == 0 ||
+        hp_.ssm_d_inner != 64 * hp_.ssm_n_group || hp_.ssm_d_conv != 4 || np.n_stream != 3 ||
+        hp_.expert_gating_func != 2 || gguf_u32(gguf_, k("expert_shared_count"), 0) != 1 ||
+        np.idx_top_k == 0 || np.idx_head_dim == 0 || np.idx_n_head == 0 || np.moe_latent == 0 ||
+        hp_.nextn_predict_layers > 1)
+        throw std::runtime_error("nemochonk: unsupported configuration");
+    for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        const bool attn = hp_.n_head_kv_l[il] > 0;
+        if (attn && hp_.n_head_kv_l[il] != 1)
+            throw std::runtime_error("nemochonk: attention layers are expected to have one KV head");
+        if (il >= hp_.n_main() && (!attn || !np.n_ff_exp[il] || np.n_ff[il]))
+            throw std::runtime_error("nemochonk: expected an MTP attention + MoE layer");
+    }
+    hp_.expert_weights_norm = gguf_bool(gguf_, k("expert_weights_norm"), true);
 }
 
 // The core's weights are per physical layer and the loop's message controllers
@@ -1096,6 +1233,23 @@ std::string Model::summary() const {
         for (uint32_t il = 0; il < hp_.n_layer; ++il) n_conv += hp_.is_recurrent(il) ? 1 : 0;
         os << "shortconv     = " << n_conv << "/" << hp_.n_layer << " layers, l_cache "
            << hp_.shortconv_l_cache << "\n";
+    }
+    if (hp_.arch == Arch::NEMOCHONK) {
+        const NemoParams & np = hp_.nemo;
+        uint32_t n_attn = 0, n_moe = 0, n_dense = 0;
+        for (uint32_t il = 0; il < hp_.n_main(); ++il) {
+            n_attn  += hp_.n_head_kv_l[il] > 0;
+            n_moe   += np.n_ff_exp[il] > 0;
+            n_dense += np.n_ff[il] > 0;
+        }
+        os << "layers        = " << hp_.n_main() - n_attn << " GDP + " << n_attn << " MQA (NoPE, DSA top-"
+           << np.idx_top_k << ", indexer " << np.idx_n_head << "x" << np.idx_head_dim << "); "
+           << n_moe << " MoE, " << n_dense << " dense, " << hp_.n_main() - n_moe - n_dense << " without FFN\n"
+           << "GDP           = " << hp_.ssm_n_group << " heads, qk " << hp_.ssm_d_state << ", v "
+           << hp_.ssm_d_inner / hp_.ssm_n_group << ", " << np.n_householder << " updates per token\n"
+           << "latent MoE    = " << hp_.n_embd << " -> " << np.moe_latent << ", " << hp_.n_expert
+           << " experts (used " << hp_.n_expert_used << ") + 1 shared, relu^2\n"
+           << "hyper-conn    = " << np.n_stream << " static streams\n";
     }
     if (hp_.has_gdn) {
         os << "GDN: d_inner=" << hp_.ssm_d_inner << " n_group=" << hp_.ssm_n_group

@@ -8,7 +8,7 @@
 // times -- so it gets its own graph builder instead of a branch at every step
 // of the existing ones. Runtime forwards to it when the model is inkling2.
 
-#include "runtime.h"
+#include "engine.h"
 
 #include <memory>
 #include <vector>
@@ -17,8 +17,9 @@ namespace questwend {
 
 class Model;
 
-class InklingEngine {
+class InklingEngine : public Engine {
 public:
+    const char * name() const override { return "inkling2"; }
     InklingEngine(Model & model, const RuntimeConfig & cfg);
     ~InklingEngine();
 

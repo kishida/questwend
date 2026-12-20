@@ -84,12 +84,15 @@ Tokenizer::Tokenizer(const Vocab & vocab) {
     pre_     = vocab.pre == "deepseek-v3" ? Pre::DEEPSEEK3
              : vocab.pre == "lfm2"        ? Pre::LLAMA3
              : vocab.pre == "inkling2" || vocab.pre == "gpt-4o" ? Pre::GPT4O
+             : vocab.pre == "tekken" || vocab.pre == "pixtral" ? Pre::TEKKEN
+             : vocab.pre == "tekken-num3" ? Pre::TEKKEN_NUM3
              :                              Pre::QWEN;
     // llama.cpp clears the BOS for inkling2 whatever the file says
     if (vocab.pre == "inkling2") { bos_ = -1; add_bos_ = false; }
     // "qwen4" is Qwen3.5's pre-tokenizer on a tiktoken-encoded vocab: a piece
     // that is itself a token is taken whole, as in llama.cpp (ignore_merges)
-    ignore_merges_ = pre_ == Pre::LLAMA3 || vocab.pre == "qwen4";
+    ignore_merges_ = pre_ == Pre::LLAMA3 || vocab.pre == "qwen4" || mistral_chat();
+    if (mistral_chat()) add_bos_ = true;   // as llama.cpp forces for the tekken family
     qwen4_chat_ = vocab.chat_template.find("Reasoning effort is set to") != std::string::npos;
 
     id_to_token_ = vocab.tokens;
@@ -104,6 +107,12 @@ Tokenizer::Tokenizer(const Vocab & vocab) {
             { "<|content_thinking|>", "<think>" }, { "<|content_text|>", "</think>" },
             { "<|message_model|>", "" }, { "<|end_message|>", "" },
         };
+        for (const auto & a : alias)
+            if (auto it = token_ids_.find(a.first); it != token_ids_.end()) decode_alias_.push_back({ it->second, a.second });
+    }
+    if (mistral_chat()) {
+        // [THINK]R[/THINK]C reads as <think>R</think>C for the reasoning split
+        const std::pair<const char *, const char *> alias[] = { { "[THINK]", "<think>" }, { "[/THINK]", "</think>" } };
         for (const auto & a : alias)
             if (auto it = token_ids_.find(a.first); it != token_ids_.end()) decode_alias_.push_back({ it->second, a.second });
     }
@@ -280,6 +289,8 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string & text) const 
         case Pre::DEEPSEEK3: return pretokenize_deepseek3(text);
         case Pre::LLAMA3:    return pretokenize_qwen(text, 3);
         case Pre::GPT4O:     return pretokenize_gpt4o(text);
+        case Pre::TEKKEN:
+        case Pre::TEKKEN_NUM3: return pretokenize_gpt4o(text);
         default:             return pretokenize_qwen(text);
     }
 }
@@ -360,7 +371,14 @@ std::vector<std::string> Tokenizer::pretokenize_qwen(const std::string & text, i
 // Words split at case changes ("CamelCase" -> "Camel", "Case"). Case is exact
 // for ASCII; beyond it iswupper/iswlower decide (BMP), and a letter that is
 // neither counts as Lo, which both classes accept.
+//
+// The tekken family (Mistral) is the same split without the contractions, with
+// letter case judged on ASCII only (llama.cpp's adaptation: any other letter or
+// mark belongs to both classes), and with digits one at a time ("tekken") or in
+// groups of three aligned to the right of the run ("tekken-num3": 1234567 ->
+// 1, 234, 567).
 std::vector<std::string> Tokenizer::pretokenize_gpt4o(const std::string & text) const {
+    const bool tekken = pre_ == Pre::TEKKEN || pre_ == Pre::TEKKEN_NUM3;
     auto cps = utf8_decode(text);
     std::vector<std::string> pieces;
     const size_t n = cps.size();
@@ -376,7 +394,7 @@ std::vector<std::string> Tokenizer::pretokenize_gpt4o(const std::string & text) 
         if (c < 0x80) return (c>='A'&&c<='Z') ? 1 : (c>='a'&&c<='z') ? 2 : 0;
         if (is_mark(c)) return 3;
         if (!is_letter(c)) return 0;
-        if (c <= 0xFFFF) {
+        if (!tekken && c <= 0xFFFF) {
             if (iswupper((wint_t) c)) return 1;
             if (iswlower((wint_t) c)) return 2;
         }
@@ -423,11 +441,14 @@ std::vector<std::string> Tokenizer::pretokenize_gpt4o(const std::string & text) 
             if (can_prefix && i + 1 < n) end = f(i + 1);
             if (!end) end = f(i);
         }
-        if (end) { end += contraction(end); emit(i, end); i = end; continue; }
+        if (end) { if (!tekken) end += contraction(end); emit(i, end); i = end; continue; }
         if (is_digit(c)) {
-            size_t j = i + 1;
-            while (j < n && j - i < 3 && is_digit(cps[j].cp)) ++j;
-            emit(i, j); i = j; continue;
+            size_t run = i + 1;
+            while (run < n && is_digit(cps[run].cp)) ++run;
+            size_t len = std::min<size_t>(run - i, 3);
+            if (pre_ == Pre::TEKKEN) len = 1;
+            else if (pre_ == Pre::TEKKEN_NUM3) len = (run - i) % 3 ? (run - i) % 3 : 3;
+            emit(i, i + len); i += len; continue;
         }
         auto is_punct = [&](uint32_t d){ return !is_space(d) && !is_letter(d) && !is_digit(d); };
         if (is_punct(c) || (c == ' ' && i + 1 < n && is_punct(cps[i+1].cp))) {

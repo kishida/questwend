@@ -26,6 +26,7 @@ struct CommonOptions {
     size_t      ngram_cache_mb = 256;       // --ngram-cache <MB>
     bool        reasoning = true;           // --reasoning on|off
     bool        use_mtp = false;            // --mtp
+    std::string mtp_path;                   // --mtp-model <gguf> (implies --mtp)
     int         n_draft = 1;                // --draft <N>
     int         n_loops = 0;                // --loops <N> (0 = the model's own)
     bool        embd_q8 = false;            // --embd-q8
