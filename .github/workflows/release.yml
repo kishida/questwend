@@ -96,8 +96,16 @@ jobs:
         if: runner.os == 'macOS'
         run: brew untap aws/tap || true
 
+      # ccache-action unpacks its Windows build with unzip, which the Windows
+      # image's Git sh no longer has. ggml uses ccache only when it is found,
+      # so a failed setup costs build time, not the build.
+      - name: unzip for ccache-action
+        if: runner.os == 'Windows'
+        run: choco install unzip -y --no-progress || true
+
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2.23
+        continue-on-error: true
         with:
           key: ${{ matrix.name }}
           max-size: 2G
